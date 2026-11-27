@@ -1,0 +1,27 @@
+{
+	"name": "tg-weex-copier",
+	"version": "1.0.0",
+	"description": "",
+	"main": "index.js",
+	"scripts": {
+		"test": "echo \"Error: no test specified\" && exit 1",
+		"rr": "tsx src/rr.ts"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/merci54/tg-weex-copier.git"
+	},
+	"keywords": [],
+	"author": "",
+	"license": "ISC",
+	"type": "module",
+	"bugs": {
+		"url": "https://github.com/merci54/tg-weex-copier/issues"
+	},
+	"homepage": "https://github.com/merci54/tg-weex-copier#readme",
+	"devDependencies": {
+		"@types/node": "^26.6.11",
+		"tsx": "^4.23.15",
+		"typescript": "^7.0.2"
+	}
+}

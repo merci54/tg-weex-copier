@@ -1,0 +1,10 @@
+# библиотеки: тяжёлые, ставятся через npm install
+node_modules/
+# собранный код
+dist/
+# секреты: НИКОГДА не в git
+.env
+# служебные файлы Mac
+.DS_Store
+
+CLAUDE.md
