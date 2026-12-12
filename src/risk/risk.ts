@@ -1,0 +1,150 @@
+import Decimal from 'decimal.js';
+
+export type Num = number | string | Decimal;
+
+const MAINTENANCE_MARGIN = new Decimal('0.005');
+const LIQUIDATION_BUFFER = new Decimal('1.5');
+
+export function stepFromPrecision(precision: number) {
+	return new Decimal(10).pow(-precision);
+}
+
+export function roundDown(value: Num, step: Num) {
+	const s = new Decimal(step);
+	return new Decimal(value).div(s).floor().mul(s);
+}
+
+export function roundPrice(value: Num, precision: number) {
+	return new Decimal(value).toDecimalPlaces(
+		Math.max(0, precision),
+		Decimal.ROUND_HALF_UP
+	);
+}
+
+export function formatQty(value: Num, precision: number) {
+	return new Decimal(value).toFixed(Math.max(0, precision), Decimal.ROUND_DOWN);
+}
+
+export interface SizeInput {
+	entry: Num;
+	stop: Num;
+	riskUsd: Num;
+	feeRate: Num;
+	qtyStep: Num;
+	minQty: Num;
+}
+
+export function positionSize(input: SizeInput) {
+	const entry = new Decimal(input.entry);
+	const stop = new Decimal(input.stop);
+	const fee = new Decimal(input.feeRate);
+	const lossPerUnit = entry
+		.minus(stop)
+		.abs()
+		.plus(entry.mul(fee))
+		.plus(stop.mul(fee));
+	if (lossPerUnit.lte(0)) throw new Error('Stop equals entry');
+	const qty = roundDown(
+		new Decimal(input.riskUsd).div(lossPerUnit),
+		input.qtyStep
+	);
+	if (qty.lt(input.minQty)) {
+		return { qty: new Decimal(0), lossAtStop: new Decimal(0), tooSmall: true };
+	}
+	return { qty, lossAtStop: qty.mul(lossPerUnit), tooSmall: false };
+}
+
+export interface LeverageInput {
+	entry: Num;
+	stop: Num;
+	qty: Num;
+	availableUsd: Num;
+	maxMarginShare: Num;
+	maxLeverage: number;
+}
+
+export function maxSafeLeverage(entry: Num, stop: Num) {
+	const stopPct = new Decimal(entry).minus(stop).abs().div(entry);
+	return Math.floor(
+		new Decimal(1)
+			.div(stopPct.mul(LIQUIDATION_BUFFER).plus(MAINTENANCE_MARGIN))
+			.toNumber()
+	);
+}
+
+export function chooseLeverage(input: LeverageInput) {
+	const notional = new Decimal(input.qty).mul(input.entry);
+	const budget = new Decimal(input.availableUsd).mul(input.maxMarginShare);
+	const limit = Math.min(
+		input.maxLeverage,
+		maxSafeLeverage(input.entry, input.stop)
+	);
+	if (budget.lte(0) || limit < 1) {
+		return {
+			ok: false as const,
+			reason: 'Not enough money or stop too wide for any leverage'
+		};
+	}
+	const needed = Math.max(1, Math.ceil(notional.div(budget).toNumber()));
+	if (needed > limit) {
+		return {
+			ok: false as const,
+			reason: `Not enough money: needs x${needed}, safe max is x${limit}`
+		};
+	}
+	return { ok: true as const, leverage: needed, margin: notional.div(needed) };
+}
+
+const DEFAULT_SPLITS: Record<number, number[]> = {
+	1: [100],
+	2: [50, 50],
+	3: [40, 30, 30],
+	4: [40, 30, 20, 10]
+};
+
+export function takeSplit(targets: number, custom?: number[] | null) {
+	if (custom && custom.length === targets) return custom;
+	if (DEFAULT_SPLITS[targets]) return DEFAULT_SPLITS[targets]!;
+	const head = [40, 30, 20];
+	const rest = 10 / (targets - 3);
+	return [...head, ...Array.from({ length: targets - 3 }, () => rest)];
+}
+
+export function splitQty(qty: Num, percents: number[], step: Num, minQty: Num) {
+	const total = new Decimal(qty);
+	const parts = percents.map(pct => roundDown(total.mul(pct).div(100), step));
+	const used = parts
+		.slice(0, -1)
+		.reduce((sum, part) => sum.plus(part), new Decimal(0));
+	parts[parts.length - 1] = total.minus(used);
+	const merged: Decimal[] = [];
+	for (const part of parts) {
+		if (part.lt(minQty) && merged.length) {
+			merged[merged.length - 1] = merged[merged.length - 1]!.plus(part);
+		} else {
+			merged.push(part);
+		}
+	}
+	if (merged.length > 1 && merged[0]!.lt(minQty)) {
+		merged[1] = merged[1]!.plus(merged[0]!);
+		merged.shift();
+	}
+	return merged;
+}
+
+export function pnl(side: 'LONG' | 'SHORT', entry: Num, exit: Num, qty: Num) {
+	const diff = new Decimal(exit).minus(entry);
+	return (side === 'LONG' ? diff : diff.neg()).mul(qty);
+}
+
+export function breakevenPrice(
+	side: 'LONG' | 'SHORT',
+	entry: Num,
+	feeRate: Num
+) {
+	const buffer = new Decimal(feeRate).mul(2);
+	const e = new Decimal(entry);
+	return side === 'LONG'
+		? e.mul(buffer.plus(1))
+		: e.mul(new Decimal(1).minus(buffer));
+}

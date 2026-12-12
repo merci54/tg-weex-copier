@@ -1,0 +1,151 @@
+import Decimal from 'decimal.js';
+import {
+	breakevenPrice,
+	formatQty,
+	chooseLeverage,
+	maxSafeLeverage,
+	pnl,
+	positionSize,
+	roundDown,
+	splitQty,
+	stepFromPrecision,
+	takeSplit
+} from '../src/risk/risk';
+
+describe('positionSize', () => {
+	it('matches the PHAROS calculation from the chat', () => {
+		const { qty } = positionSize({
+			entry: 0.7162,
+			stop: 0.69,
+			riskUsd: 15,
+			feeRate: 0.00055,
+			qtyStep: 1,
+			minQty: 1
+		});
+		expect(qty.toNumber()).toBe(556);
+	});
+
+	it('never risks more than the limit after rounding', () => {
+		const { lossAtStop } = positionSize({
+			entry: 1688,
+			stop: 1697.5,
+			riskUsd: 2,
+			feeRate: 0.0008,
+			qtyStep: 0.001,
+			minQty: 0.001
+		});
+		expect(lossAtStop.lte(2)).toBe(true);
+	});
+
+	it('reports too small size instead of rounding up', () => {
+		const result = positionSize({
+			entry: 60000,
+			stop: 59000,
+			riskUsd: 1,
+			feeRate: 0.0008,
+			qtyStep: 0.001,
+			minQty: 0.001
+		});
+		expect(result.tooSmall).toBe(true);
+	});
+
+	it('throws when stop equals entry', () => {
+		expect(() =>
+			positionSize({
+				entry: 1,
+				stop: 1,
+				riskUsd: 1,
+				feeRate: 0,
+				qtyStep: 1,
+				minQty: 1
+			})
+		).toThrow();
+	});
+});
+
+describe('leverage', () => {
+	it('keeps liquidation behind the stop', () => {
+		expect(maxSafeLeverage(100, 98)).toBe(28);
+		expect(maxSafeLeverage(100, 90)).toBe(6);
+	});
+
+	it('picks the lowest leverage that fits the margin budget', () => {
+		const result = chooseLeverage({
+			entry: 0.7162,
+			stop: 0.69,
+			qty: 556,
+			availableUsd: 100,
+			maxMarginShare: 0.3,
+			maxLeverage: 20
+		});
+		expect(result).toMatchObject({ ok: true, leverage: 14 });
+	});
+
+	it('refuses when margin does not fit', () => {
+		const result = chooseLeverage({
+			entry: 0.7162,
+			stop: 0.69,
+			qty: 556,
+			availableUsd: 20,
+			maxMarginShare: 0.3,
+			maxLeverage: 20
+		});
+		expect(result.ok).toBe(false);
+	});
+});
+
+describe('takes', () => {
+	it('uses channel rules 40/30/20/10 and 40/30/30', () => {
+		expect(takeSplit(4)).toEqual([40, 30, 20, 10]);
+		expect(takeSplit(3)).toEqual([40, 30, 30]);
+	});
+
+	it('splits quantity on lot step and keeps the total', () => {
+		const parts = splitQty(556, [40, 30, 20, 10], 1, 1);
+		expect(parts.map(p => p.toNumber())).toEqual([222, 166, 111, 57]);
+		expect(parts.reduce((s, p) => s.plus(p), new Decimal(0)).toNumber()).toBe(
+			556
+		);
+	});
+
+	it('merges parts below the minimum size', () => {
+		const parts = splitQty(3, [40, 30, 20, 10], 1, 1);
+		expect(parts.reduce((s, p) => s.plus(p), new Decimal(0)).toNumber()).toBe(
+			3
+		);
+		expect(parts.every(p => p.gte(1))).toBe(true);
+	});
+});
+
+describe('helpers', () => {
+	it('rounds down to step', () => {
+		expect(roundDown('1.23456', '0.01').toString()).toBe('1.23');
+	});
+
+	it('calculates pnl for short', () => {
+		expect(pnl('SHORT', 100, 90, 2).toNumber()).toBe(20);
+	});
+});
+
+describe('breakevenPrice', () => {
+	it('covers fees on both sides', () => {
+		expect(breakevenPrice('LONG', 100, 0.001).toNumber()).toBe(100.2);
+		expect(breakevenPrice('SHORT', 100, 0.001).toNumber()).toBe(99.8);
+	});
+});
+
+describe('negative quantity precision', () => {
+	it('sizes in lots of 10 and formats without decimals', () => {
+		const { qty } = positionSize({
+			entry: 0.7162,
+			stop: 0.69,
+			riskUsd: 15,
+			feeRate: 0.00055,
+			qtyStep: stepFromPrecision(-1),
+			minQty: 10
+		});
+		expect(qty.toNumber()).toBe(550);
+		expect(formatQty(qty, -1)).toBe('550');
+		expect(formatQty('0.12345', 3)).toBe('0.123');
+	});
+});
