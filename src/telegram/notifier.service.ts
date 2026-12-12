@@ -14,7 +14,7 @@ export class NotifierService {
 	) {}
 
 	async send(text: string) {
-		const message = `${this.config.dryRun ? '[PAPER] ' : ''}${text}`;
+		const message = `${this.config.dryRun ? '[БУМАГА] ' : ''}${text}`;
 		this.logger.log(message);
 		if (this.bot.enabled) {
 			try {

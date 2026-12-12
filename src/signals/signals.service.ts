@@ -134,7 +134,7 @@ export class SignalsService {
 		if (conflict) {
 			this.logger.warn(`Message ${message.messageId}: ${conflict}`);
 			await this.notifier.send(
-				`⚠️ Parser and AI disagree, skipped. ${conflict}\n\n${message.text.slice(0, 500)}`
+				`⚠️ Парсер и AI не согласны, пропускаю: ${conflict}\n\n${message.text.slice(0, 500)}`
 			);
 		} else if (result.kind !== 'none') {
 			this.logger.log(

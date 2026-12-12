@@ -82,14 +82,14 @@ export function chooseLeverage(input: LeverageInput) {
 	if (budget.lte(0) || limit < 1) {
 		return {
 			ok: false as const,
-			reason: 'Not enough money or stop too wide for any leverage'
+			reason: 'не хватает денег или стоп слишком широкий для любого плеча'
 		};
 	}
 	const needed = Math.max(1, Math.ceil(notional.div(budget).toNumber()));
 	if (needed > limit) {
 		return {
 			ok: false as const,
-			reason: `Not enough money: needs x${needed}, safe max is x${limit}`
+			reason: `не хватает денег: нужно плечо x${needed}, безопасный максимум x${limit}`
 		};
 	}
 	return { ok: true as const, leverage: needed, margin: notional.div(needed) };

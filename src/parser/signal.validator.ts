@@ -8,26 +8,26 @@ export function validateSignal(
 	const entry = signal.entry ?? price;
 	const isLong = signal.side === 'LONG';
 
-	if (entry <= 0 || signal.stop <= 0) return 'non-positive price';
+	if (entry <= 0 || signal.stop <= 0) return 'цена не больше нуля';
 	if (isLong ? signal.stop >= entry : signal.stop <= entry) {
-		return `stop ${signal.stop} is on the wrong side of entry ${entry}`;
+		return `стоп ${signal.stop} не с той стороны от входа ${entry}`;
 	}
 	const wrongTarget = signal.targets.find(target =>
 		isLong ? target <= entry : target >= entry
 	);
 	if (wrongTarget !== undefined) {
-		return `target ${wrongTarget} is on the wrong side of entry ${entry}`;
+		return `тейк ${wrongTarget} не с той стороны от входа ${entry}`;
 	}
 	const distancePct = (Math.abs(entry - signal.stop) / entry) * 100;
 	if (distancePct > maxStopDistancePct) {
-		return `stop distance ${distancePct.toFixed(2)}% is above ${maxStopDistancePct}%`;
+		return `стоп дальше ${maxStopDistancePct}% от входа (${distancePct.toFixed(2)}%)`;
 	}
 	const pricePct = (Math.abs(price - entry) / entry) * 100;
 	if (pricePct > 20) {
-		return `market price ${price} is too far from entry ${entry}`;
+		return `рынок ${price} слишком далеко от входа ${entry}`;
 	}
 	if (isLong ? price <= signal.stop : price >= signal.stop) {
-		return `market price ${price} is already past the stop ${signal.stop}`;
+		return `рынок ${price} уже за стопом ${signal.stop}`;
 	}
 	return null;
 }
