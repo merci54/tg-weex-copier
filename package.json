@@ -17,7 +17,8 @@
 		"tg:login": "tsx src/scripts/tg-login.ts",
 		"tg:dump": "tsx src/scripts/tg-dump.ts",
 		"weex:check": "tsx src/scripts/weex-check.ts",
-		"rr": "tsx src/rr.ts"
+		"rr": "tsx src/rr.ts",
+		"tg:chats": "tsx src/scripts/tg-chats.ts"
 	},
 	"repository": {
 		"type": "git",

@@ -27,6 +27,12 @@ export class SignalsService {
 		if (result.kind === 'update' && !message.edited) {
 			const event: UpdateParsedEvent = {
 				channelId: message.channelId,
+				messageId: message.messageId,
+				replyToId: message.replyToId,
+				signalId: await this.findRepliedSignal(
+					message.channelId,
+					message.replyToId
+				),
 				update: result
 			};
 			await this.events.emitAsync(UPDATE_PARSED, event);
@@ -43,9 +49,28 @@ export class SignalsService {
 			}
 		});
 		if (exists) {
+			if (Number(exists.stop) === result.stop) return;
 			this.logger.log(
-				`Signal ${exists.id} was edited in the channel, keeping the first version`
+				`Signal #${exists.id} edited: stop ${exists.stop} → ${result.stop}`
 			);
+			await this.prisma.signal.update({
+				where: { id: exists.id },
+				data: { stop: result.stop }
+			});
+			const event: UpdateParsedEvent = {
+				channelId: message.channelId,
+				messageId: message.messageId,
+				replyToId: null,
+				signalId: exists.id,
+				update: {
+					kind: 'update',
+					action: 'MOVE_STOP',
+					symbol: result.symbol,
+					price: result.stop,
+					all: false
+				}
+			};
+			await this.events.emitAsync(UPDATE_PARSED, event);
 			return;
 		}
 
@@ -70,5 +95,21 @@ export class SignalsService {
 			signal: result
 		};
 		await this.events.emitAsync(SIGNAL_PARSED, event);
+	}
+
+	async findRepliedSignal(channelId: number, replyToId: bigint | null) {
+		let messageId = replyToId;
+		for (let hop = 0; messageId !== null && hop < 3; hop++) {
+			const signal = await this.prisma.signal.findUnique({
+				where: { channelId_messageId: { channelId, messageId } }
+			});
+			if (signal) return signal.id;
+			const raw = await this.prisma.rawMessage.findFirst({
+				where: { channelId, messageId },
+				orderBy: { version: 'desc' }
+			});
+			messageId = raw?.replyToId ?? null;
+		}
+		return null;
 	}
 }

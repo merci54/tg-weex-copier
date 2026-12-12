@@ -137,6 +137,13 @@ export class PositionMonitor
 			position.symbol,
 			position.side
 		);
+		if (slOrderId) {
+			const trigger = roundPrice(
+				position.stopPrice.toString(),
+				info.pricePrecision
+			).toString();
+			await this.exchange.moveStop(slOrderId, trigger).catch(() => undefined);
+		}
 		if (!slOrderId) {
 			try {
 				slOrderId = await this.exchange.placeStopLoss({

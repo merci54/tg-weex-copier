@@ -108,6 +108,7 @@ describe('App (e2e)', () => {
 		await events.emitAsync(MESSAGE_RECEIVED, {
 			channelId: channel.id,
 			messageId: 1n,
+			replyToId: null,
 			text: '#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080, 2120',
 			postedAt: new Date(),
 			edited: false
@@ -165,6 +166,7 @@ describe('App (e2e)', () => {
 		await events.emitAsync(MESSAGE_RECEIVED, {
 			channelId: channel.id,
 			messageId: 2n,
+			replyToId: null,
 			text: '#ETH SHORT\nВход: 2000\nСтоп: 1950\nЦели: 1900',
 			postedAt: new Date(),
 			edited: false
@@ -174,5 +176,30 @@ describe('App (e2e)', () => {
 		});
 		expect(bad.status).toBe('SKIPPED');
 		expect(bad.skipReason).toMatch(/wrong side/);
+	});
+	it('moves the stop when the channel replies to a signal', async () => {
+		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
+		const events = app.get(EventEmitter2);
+		await events.emitAsync(MESSAGE_RECEIVED, {
+			channelId: channel.id,
+			messageId: 3n,
+			replyToId: null,
+			text: '#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080',
+			postedAt: new Date(),
+			edited: false
+		});
+		await events.emitAsync(MESSAGE_RECEIVED, {
+			channelId: channel.id,
+			messageId: 4n,
+			replyToId: 3n,
+			text: 'Стоп переношу на 1980',
+			postedAt: new Date(),
+			edited: false
+		});
+		const signal = await prisma.signal.findFirstOrThrow({
+			where: { channelId: channel.id, messageId: 3n },
+			include: { position: true }
+		});
+		expect(Number(signal.position?.stopPrice)).toBe(1980);
 	});
 });

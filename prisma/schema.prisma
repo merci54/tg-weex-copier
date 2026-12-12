@@ -55,6 +55,7 @@ model RawMessage {
   id         Int       @id @default(autoincrement())
   channelId  Int       @map("channel_id")
   messageId  BigInt    @map("message_id")
+  replyToId  BigInt?   @map("reply_to_id")
   version    Int       @default(1)
   text       String
   postedAt   DateTime  @map("posted_at") @db.Timestamptz

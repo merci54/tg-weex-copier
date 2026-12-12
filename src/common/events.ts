@@ -7,6 +7,7 @@ export const UPDATE_PARSED = 'update.parsed';
 export interface MessageReceivedEvent {
 	channelId: number;
 	messageId: bigint;
+	replyToId: bigint | null;
 	text: string;
 	postedAt: Date;
 	edited: boolean;
@@ -21,5 +22,8 @@ export interface SignalParsedEvent {
 
 export interface UpdateParsedEvent {
 	channelId: number;
+	messageId: bigint;
+	replyToId: bigint | null;
+	signalId: number | null;
 	update: ParsedUpdate;
 }

@@ -219,35 +219,53 @@ export class TradingService {
 	}
 
 	@OnEvent(UPDATE_PARSED, { async: true, promisify: true })
-	async onUpdate({ channelId, update }: UpdateParsedEvent) {
-		const positions = await this.prisma.position.findMany({
-			where: {
-				status: { in: ACTIVE_STATUSES },
-				signal: { channelId },
-				...(update.symbol ? { symbol: `${update.symbol}USDT` } : {})
-			},
-			orderBy: { createdAt: 'desc' }
-		});
+	async onUpdate({ channelId, signalId, update }: UpdateParsedEvent) {
+		let positions;
+		if (signalId !== null) {
+			positions = await this.prisma.position.findMany({
+				where: { signalId, status: { in: ACTIVE_STATUSES } }
+			});
+		} else if (update.symbol || update.all) {
+			positions = await this.prisma.position.findMany({
+				where: {
+					status: { in: ACTIVE_STATUSES },
+					signal: { channelId },
+					...(update.symbol ? { symbol: `${update.symbol}USDT` } : {})
+				},
+				orderBy: { createdAt: 'desc' }
+			});
+		} else {
+			const open = await this.prisma.position.count({
+				where: { status: { in: ACTIVE_STATUSES }, signal: { channelId } }
+			});
+			if (open) {
+				await this.notifier.send(
+					`⚠️ Channel says "${update.action}" without replying to a signal, check it by hand`
+				);
+			}
+			return;
+		}
 		if (!positions.length) return;
-		if (positions.length > 1) {
+		if (positions.length > 1 && !update.all) {
 			await this.notifier.send(
 				`⚠️ Channel update "${update.action}" matches ${positions.length} positions, do it by hand`
 			);
 			return;
 		}
-		const position = positions[0]!;
-		try {
-			if (update.action === 'CLOSE') {
-				await this.close(position.id, 'channel said close');
-			} else if (update.action === 'BREAKEVEN') {
-				await this.moveStopToBreakeven(position.id);
-			} else if (update.price !== null) {
-				await this.moveStop(position.id, update.price);
+		for (const position of positions) {
+			try {
+				if (update.action === 'CLOSE') {
+					await this.close(position.id, 'channel said close');
+				} else if (update.action === 'BREAKEVEN') {
+					await this.moveStopToBreakeven(position.id);
+				} else if (update.price !== null) {
+					await this.moveStop(position.id, update.price);
+				}
+			} catch (error) {
+				await this.notifier.send(
+					`❌ ${position.symbol} ${update.action}: ${(error as Error).message}`
+				);
 			}
-		} catch (error) {
-			await this.notifier.send(
-				`❌ ${position.symbol} ${update.action}: ${(error as Error).message}`
-			);
 		}
 	}
 
@@ -255,6 +273,16 @@ export class TradingService {
 		const position = await this.prisma.position.findUniqueOrThrow({
 			where: { id: positionId }
 		});
+		if (position.status === 'PENDING') {
+			await this.prisma.position.update({
+				where: { id: positionId },
+				data: { stopPrice: price }
+			});
+			await this.notifier.send(
+				`🛡 ${position.symbol}: stop will be ${price} after the entry fills`
+			);
+			return;
+		}
 		if (!position.slOrderId) throw new Error('stop order is not known yet');
 		const info = await this.exchange.symbolInfo(position.symbol);
 		const last = await this.exchange.lastPrice(position.symbol);

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Api, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { parseMessage } from '../parser/signal.parser';
-import { needsDialogs, normalizeChannel } from '../telegram/channel';
+import { needsDialogs, parseChannel, replyToOf } from '../telegram/channel';
 
 async function main() {
 	const limit = Number(process.argv[2] ?? 200);
@@ -30,14 +30,17 @@ async function main() {
 	);
 	await client.connect();
 	mkdirSync('fixtures', { recursive: true });
-	const targets = channels.map(normalizeChannel);
+	const targets = channels.map(parseChannel);
 	if (needsDialogs(targets)) await client.getDialogs({ limit: 500 });
 
-	for (const [index, channel] of targets.entries()) {
+	for (const [index, target] of targets.entries()) {
 		const name = channels[index]!;
 		let messages;
 		try {
-			messages = await client.getMessages(channel, { limit });
+			messages = await client.getMessages(target.peer, {
+				limit,
+				...(target.topic && target.topic !== 1 ? { replyTo: target.topic } : {})
+			});
 		} catch (error) {
 			console.error(`${name}: ${(error as Error).message}`);
 			continue;
@@ -50,13 +53,11 @@ async function main() {
 			.map(message => ({
 				id: message.id,
 				date: new Date(message.date * 1000).toISOString(),
+				replyTo: replyToOf(message.replyTo),
 				text: message.message,
 				parsed: parseMessage(message.message)
 			}));
-		const file = join(
-			'fixtures',
-			`${String(channel).replace(/[^a-z0-9_-]/gi, '_')}.json`
-		);
+		const file = join('fixtures', `${name.replace(/[^a-z0-9_-]/gi, '_')}.json`);
 		writeFileSync(file, JSON.stringify(rows, null, '\t'));
 		const signals = rows.filter(row => row.parsed.kind === 'signal').length;
 		const updates = rows.filter(row => row.parsed.kind === 'update').length;

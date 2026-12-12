@@ -10,7 +10,7 @@ import { StringSession } from 'teleproto/sessions';
 import { AppConfig } from '../config/app.config';
 import { MESSAGE_RECEIVED, MessageReceivedEvent } from '../common/events';
 import { PrismaService } from '../prisma/prisma.service';
-import { needsDialogs, normalizeChannel } from './channel';
+import { needsDialogs, parseChannel, replyToOf, topicOf } from './channel';
 
 @Injectable()
 export class TelegramService
@@ -18,7 +18,10 @@ export class TelegramService
 {
 	private readonly logger = new Logger(TelegramService.name);
 	private client: TelegramClient | null = null;
-	private channels = new Map<string, number>();
+	private channels = new Map<
+		string,
+		{ id: number; topics: Set<number> | null }
+	>();
 
 	constructor(
 		private readonly config: AppConfig,
@@ -58,14 +61,14 @@ export class TelegramService
 		}
 		this.client = client;
 
-		const targets = channels.map(normalizeChannel);
+		const targets = channels.map(parseChannel);
 		if (needsDialogs(targets)) await client.getDialogs({ limit: 500 });
-		const watched: (string | number)[] = [];
+		const watched = new Set<string | number>();
 
 		for (const [index, target] of targets.entries()) {
 			const name = channels[index]!;
 			try {
-				const entity = await client.getEntity(target);
+				const entity = await client.getEntity(target.peer);
 				const tgId = BigInt(String(entity.id));
 				const title = 'title' in entity ? String(entity.title) : name;
 				const username =
@@ -77,9 +80,16 @@ export class TelegramService
 					update: { title, username },
 					create: { tgId, title, username }
 				});
-				this.channels.set(String(entity.id), channel.id);
-				watched.push(target);
-				this.logger.log(`Listening ${title} (${name})`);
+				const key = String(entity.id);
+				const known = this.channels.get(key);
+				const topics =
+					target.topic === null || (known && known.topics === null)
+						? null
+						: new Set([...(known?.topics ?? []), target.topic]);
+				this.channels.set(key, { id: channel.id, topics });
+				watched.add(target.peer);
+				const where = target.topic === null ? '' : `, topic ${target.topic}`;
+				this.logger.log(`Listening ${title}${where} (${name})`);
 			} catch (error) {
 				this.logger.error(
 					`Cannot open channel ${name}: ${(error as Error).message}`
@@ -89,7 +99,7 @@ export class TelegramService
 
 		if (!this.channels.size) return;
 		client.updates.watch(
-			watched,
+			[...watched],
 			async update => {
 				if (
 					update.className !== 'UpdateNewChannelMessage' &&
@@ -113,8 +123,12 @@ export class TelegramService
 		if (message.className !== 'Message' || !message.message) return;
 		const peer = message.peerId;
 		if (peer.className !== 'PeerChannel') return;
-		const channelId = this.channels.get(String(peer.channelId));
-		if (!channelId) return;
+		const channel = this.channels.get(String(peer.channelId));
+		if (!channel) return;
+		if (channel.topics && !channel.topics.has(topicOf(message.replyTo))) {
+			return;
+		}
+		const channelId = channel.id;
 
 		const messageId = BigInt(message.id);
 		const last = await this.prisma.rawMessage.findFirst({
@@ -122,11 +136,14 @@ export class TelegramService
 			orderBy: { version: 'desc' }
 		});
 		if (last && last.text === message.message) return;
+		const reply = replyToOf(message.replyTo);
+		const replyToId = reply ? BigInt(reply) : null;
 
 		await this.prisma.rawMessage.create({
 			data: {
 				channelId,
 				messageId,
+				replyToId,
 				version: (last?.version ?? 0) + 1,
 				text: message.message,
 				postedAt: new Date(message.date * 1000),
@@ -137,6 +154,7 @@ export class TelegramService
 		const event: MessageReceivedEvent = {
 			channelId,
 			messageId,
+			replyToId,
 			text: message.message,
 			postedAt: new Date(message.date * 1000),
 			edited: edited || Boolean(last)
