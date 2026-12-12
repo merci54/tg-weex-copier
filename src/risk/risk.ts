@@ -163,3 +163,20 @@ export function riskAmount(input: {
 	}
 	return input.usd;
 }
+
+export interface TakeOrder {
+	id: number;
+	exchangeOrderId: string | null;
+	qty: Num;
+	canceled: boolean;
+}
+
+export function takesLeft(orders: TakeOrder[], filled: Num) {
+	let covered = new Decimal(filled);
+	return orders.map((order, index) => {
+		const qty = new Decimal(order.qty);
+		const done = !order.canceled && covered.gte(qty.mul(0.99));
+		if (!order.canceled) covered = Decimal.max(covered.minus(qty), 0);
+		return { ...order, index, done };
+	});
+}

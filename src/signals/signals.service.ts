@@ -83,7 +83,10 @@ export class SignalsService {
 					action: 'MOVE_STOP',
 					symbol: result.symbol,
 					price: result.stop,
-					all: false
+					all: false,
+					partial: false,
+					percent: null,
+					take: null
 				}
 			};
 			await this.events.emitAsync(UPDATE_PARSED, event);

@@ -32,6 +32,17 @@ const ADVICE =
 	/(?<![А-ЯЁ])(?:МОЖНО|РЕКОМЕНД|СОВЕТУЮ|Я БЫ|ПОКА НЕ|НЕ СТАВЛЮ|НЕ ДВИГАЮ|НЕ ЗАКРЫВАЮ)/u;
 const BREAKEVEN_PHRASE =
 	/(?:СТОП|SL)[^\n]{0,20}(?<![А-ЯЁ])(?:БУ|Б\/У|БЕЗУБЫТ)|(?<![А-ЯЁ])(?:В|НА)\s+(?:БУ|Б\/У|БЕЗУБЫТОК)(?![А-ЯЁ])/u;
+const PART_FIX =
+	/(?<![А-ЯЁ])ФИКС|(?<![А-ЯЁ])(?:ЗАКРЫЛ|ЗАКРЫВАЮ|ЗАКРЫВАЕМ)\S*\s+\d{1,2}\s*%/u;
+const CANCEL_LIMIT =
+	/(?<![А-ЯЁ])(?:ОТМЕН|СНИМА|СНЯЛ|УБИРА|УБРАЛ)[А-ЯЁ]*\s+ЛИМИТ|(?<![А-ЯЁ])ЛИМИТ[А-ЯЁ]*\s+(?:ОТМЕН|СНИМА|СНЯЛ|УБИРА|УБРАЛ)/u;
+const PERCENT = /(\d{1,2})\s*%/u;
+const TAKE_ORDINALS: [RegExp, number][] = [
+	[/(?<![А-ЯЁ])ПЕРВ/u, 1],
+	[/(?<![А-ЯЁ])ВТОР/u, 2],
+	[/(?<![А-ЯЁ])ТРЕТ/u, 3],
+	[/(?<![А-ЯЁ])ЧЕТВ[ЕЁ]РТ/u, 4]
+];
 const ALL_POSITIONS = /(?<![А-ЯЁ])(?:ПО\s+)?ВСЕМ\s+(?:ПОЗ|ПОЗИЦИЯМ|СДЕЛКАМ)/u;
 const TARGET_LABEL = /(?:TP|ТП|ЦЕЛЬ|TARGET)\s*№?\s*\d*/gu;
 
@@ -240,13 +251,25 @@ function parseUpdate(text: string): ParseResult | null {
 			price = value;
 		}
 	}
+	const partial = !isClose && PART_FIX.test(text);
+	if (!action && partial && text.length <= 150) action = 'PARTIAL';
+	if (!action && CANCEL_LIMIT.test(text) && text.length <= 200) {
+		action = 'CANCEL_ENTRY';
+	}
 	if (!action) return null;
+	const percent = partial ? Number(PERCENT.exec(text)?.[1] ?? 0) || null : null;
+	const take = partial
+		? (TAKE_ORDINALS.find(([pattern]) => pattern.test(text))?.[1] ?? null)
+		: null;
 	return {
 		kind: 'update',
 		action,
 		symbol: findSymbol(text),
 		price,
-		all: ALL_POSITIONS.test(text)
+		all: ALL_POSITIONS.test(text),
+		partial,
+		percent,
+		take
 	};
 }
 

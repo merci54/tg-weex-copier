@@ -10,6 +10,7 @@ import {
 	splitQty,
 	stepFromPrecision,
 	riskAmount,
+	takesLeft,
 	takeSplit
 } from '../src/risk/risk';
 
@@ -159,5 +160,37 @@ describe('riskAmount', () => {
 
 	it('uses fixed dollars when percent is off', () => {
 		expect(riskAmount({ pct: 0, usd: 50, balance: 1000 })).toBe(50);
+	});
+});
+
+describe('takesLeft', () => {
+	const orders = [
+		{ id: 1, exchangeOrderId: 'a', qty: 40, canceled: false },
+		{ id: 2, exchangeOrderId: 'b', qty: 30, canceled: false },
+		{ id: 3, exchangeOrderId: 'c', qty: 30, canceled: false }
+	];
+
+	it('marks nothing done before any fill', () => {
+		expect(takesLeft(orders, 0).map(item => item.done)).toEqual([
+			false,
+			false,
+			false
+		]);
+	});
+
+	it('marks the first take done after its fill', () => {
+		expect(takesLeft(orders, 40).map(item => item.done)).toEqual([
+			true,
+			false,
+			false
+		]);
+	});
+
+	it('skips a cancelled take', () => {
+		const list = takesLeft(
+			[{ ...orders[0]!, canceled: true }, orders[1]!, orders[2]!],
+			40
+		);
+		expect(list.map(item => item.done)).toEqual([false, true, false]);
 	});
 });

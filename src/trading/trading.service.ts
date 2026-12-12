@@ -16,6 +16,8 @@ import {
 	formatQty,
 	chooseLeverage,
 	riskAmount,
+	roundDown,
+	takesLeft,
 	positionSize,
 	roundPrice,
 	stepFromPrecision
@@ -263,7 +265,14 @@ export class TradingService {
 		}
 		for (const position of positions) {
 			try {
-				if (update.action === 'CLOSE') {
+				if (update.partial && update.action !== 'CLOSE') {
+					await this.closePart(position.id, update.percent, update.take);
+				}
+				if (update.action === 'CANCEL_ENTRY') {
+					if (position.status === 'PENDING') {
+						await this.close(position.id, 'author cancelled the limit');
+					}
+				} else if (update.action === 'CLOSE') {
 					await this.close(position.id, 'channel said close');
 				} else if (update.action === 'BREAKEVEN') {
 					await this.moveStopToBreakeven(position.id);
@@ -318,6 +327,88 @@ export class TradingService {
 			this.config.risk.feeRate
 		);
 		await this.moveStop(positionId, price.toNumber());
+	}
+
+	async closePart(
+		positionId: number,
+		percent: number | null,
+		take: number | null
+	) {
+		const position = await this.prisma.position.findUniqueOrThrow({
+			where: { id: positionId },
+			include: {
+				orders: { where: { kind: 'TAKE_PROFIT' }, orderBy: { id: 'asc' } }
+			}
+		});
+		if (position.status === 'PENDING') {
+			await this.notifier.send(
+				`ℹ️ ${position.symbol}: author fixed a part, entry is not filled yet`
+			);
+			return;
+		}
+		const info = await this.exchange.symbolInfo(position.symbol);
+		if (!info) throw new Error('symbol info is missing');
+		const remaining = new Decimal(position.remainingQty.toString());
+		const filled = new Decimal(position.qty.toString()).minus(remaining);
+		const takes = takesLeft(
+			position.orders.map(order => ({
+				id: order.id,
+				exchangeOrderId: order.exchangeOrderId,
+				qty: order.qty.toString(),
+				canceled: order.status === 'CANCELED'
+			})),
+			filled
+		);
+		const target =
+			take !== null
+				? takes.find(item => item.index === take - 1)
+				: takes.find(item => !item.done && !item.canceled);
+		if (take !== null && percent === null && (!target || target.done)) {
+			await this.notifier.send(
+				`ℹ️ ${position.symbol}: author fixed take ${take}, it is already done`
+			);
+			return;
+		}
+		const wanted = percent
+			? remaining.mul(percent).div(100)
+			: target && !target.canceled
+				? new Decimal(target.qty)
+				: remaining.mul(0.4);
+		let qty = roundDown(wanted, stepFromPrecision(info.quantityPrecision));
+		if (qty.lt(info.minQty)) return;
+		if (qty.gte(remaining)) qty = remaining;
+
+		if (target && !target.done && !target.canceled) {
+			if (target.exchangeOrderId) {
+				await this.exchange
+					.cancelAlgo(target.exchangeOrderId)
+					.catch(() => undefined);
+			}
+			await this.prisma.order.update({
+				where: { id: target.id },
+				data: { status: 'CANCELED' }
+			});
+		}
+		const fixClientId = clientId(position.id, 'f');
+		const orderId = await this.exchange.closePosition(
+			position.symbol,
+			position.side,
+			formatQty(qty, info.quantityPrecision),
+			fixClientId
+		);
+		await this.prisma.order.create({
+			data: {
+				positionId,
+				kind: 'CLOSE',
+				exchangeOrderId: orderId,
+				clientOrderId: fixClientId,
+				qty: qty.toString(),
+				status: 'NEW'
+			}
+		});
+		await this.notifier.send(
+			`✂️ ${position.symbol}: author fixed ${percent ? `${percent}%` : take ? `take ${take}` : 'a part'}, closing ${qty.toString()} by market`
+		);
 	}
 
 	async close(positionId: number, reason: string) {

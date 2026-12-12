@@ -156,6 +156,11 @@ export class PaperExchange implements ExchangeClient {
 		if (order && order.status === 'NEW') order.status = 'CANCELED';
 	}
 
+	async cancelAlgo(orderId: string) {
+		const algo = this.algos.get(orderId);
+		if (algo) algo.active = false;
+	}
+
 	async cancelProtectOrders(symbol: string, side: Side) {
 		for (const algo of this.algos.values()) {
 			if (algo.symbol === symbol && algo.side === side) algo.active = false;

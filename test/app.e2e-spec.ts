@@ -202,4 +202,44 @@ describe('App (e2e)', () => {
 		});
 		expect(Number(signal.position?.stopPrice)).toBe(1980);
 	});
+	it('fixes a part and moves the stop when the author says so', async () => {
+		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
+		const events = app.get(EventEmitter2);
+		const monitor = app.get(PositionMonitor);
+		await monitor.tick();
+		const signal = await prisma.signal.findFirstOrThrow({
+			where: { channelId: channel.id, messageId: 3n },
+			include: { position: true }
+		});
+		const positionId = signal.position!.id;
+		let position = await prisma.position.findUniqueOrThrow({
+			where: { id: positionId }
+		});
+		expect(position.status).toBe('OPEN');
+
+		price = 2010;
+		await events.emitAsync(MESSAGE_RECEIVED, {
+			channelId: channel.id,
+			messageId: 5n,
+			replyToId: 3n,
+			text: 'Часть фикс и стоп в бу🆗',
+			postedAt: new Date(),
+			edited: false
+		});
+		await monitor.tick();
+		position = await prisma.position.findUniqueOrThrow({
+			where: { id: positionId },
+			include: { orders: true }
+		});
+		const orders = await prisma.order.findMany({
+			where: { positionId },
+			orderBy: { id: 'asc' }
+		});
+		const takes = orders.filter(order => order.kind === 'TAKE_PROFIT');
+		expect(orders.some(order => order.kind === 'CLOSE')).toBe(true);
+		expect(takes[0]!.status).toBe('CANCELED');
+		expect(Number(position.remainingQty)).toBeLessThan(Number(position.qty));
+		expect(position.status).toBe('TP1_HIT');
+		expect(Number(position.stopPrice)).toBeGreaterThan(2001);
+	});
 });

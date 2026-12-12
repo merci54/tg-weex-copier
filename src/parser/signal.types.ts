@@ -9,7 +9,8 @@ export interface ParsedSignal {
 	targets: number[];
 }
 
-export type UpdateAction = 'BREAKEVEN' | 'CLOSE' | 'MOVE_STOP';
+export type UpdateAction =
+	'BREAKEVEN' | 'CLOSE' | 'MOVE_STOP' | 'PARTIAL' | 'CANCEL_ENTRY';
 
 export interface ParsedUpdate {
 	kind: 'update';
@@ -17,6 +18,9 @@ export interface ParsedUpdate {
 	symbol: string | null;
 	price: number | null;
 	all: boolean;
+	partial: boolean;
+	percent: number | null;
+	take: number | null;
 }
 
 export interface NotParsed {

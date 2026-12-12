@@ -8,9 +8,14 @@ export const AiOutput = z.object({
 	entry: z.number().nullable(),
 	stop: z.number().nullable(),
 	targets: z.array(z.number()),
-	action: z.enum(['BREAKEVEN', 'CLOSE', 'MOVE_STOP']).nullable(),
+	action: z
+		.enum(['BREAKEVEN', 'CLOSE', 'MOVE_STOP', 'PARTIAL', 'CANCEL_ENTRY'])
+		.nullable(),
 	price: z.number().nullable(),
 	all: z.boolean(),
+	partial: z.boolean(),
+	percent: z.number().nullable(),
+	take: z.number().nullable(),
 	reason: z.string()
 });
 
@@ -62,7 +67,16 @@ export function fromAi(output: AiOutput): ParseResult {
 			action: output.action,
 			symbol: cleanSymbol(output.symbol),
 			price: output.action === 'MOVE_STOP' ? output.price : null,
-			all: output.all
+			all: output.all,
+			partial: output.action === 'PARTIAL' || output.partial,
+			percent:
+				output.percent && output.percent > 0 && output.percent < 100
+					? output.percent
+					: null,
+			take:
+				output.take && output.take >= 1 && output.take <= 10
+					? Math.round(output.take)
+					: null
 		};
 	}
 	return { kind: 'none', reason: `AI: ${output.reason || 'not a signal'}` };

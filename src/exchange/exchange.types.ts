@@ -59,6 +59,7 @@ export interface ExchangeClient {
 	findStopLoss(symbol: string, side: Side): Promise<string | null>;
 	moveStop(orderId: string, triggerPrice: string): Promise<void>;
 	cancelOrder(symbol: string, orderId: string): Promise<void>;
+	cancelAlgo(orderId: string): Promise<void>;
 	cancelProtectOrders(symbol: string, side: Side): Promise<void>;
 	order(symbol: string, orderId: string): Promise<OrderState>;
 	position(symbol: string, side: Side): Promise<ExchangePosition | null>;

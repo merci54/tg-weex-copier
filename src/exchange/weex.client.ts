@@ -300,6 +300,12 @@ export class WeexClient implements ExchangeClient {
 		});
 	}
 
+	async cancelAlgo(orderId: string) {
+		await this.request('DELETE', '/capi/v3/algoOrder', {
+			query: { orderId }
+		});
+	}
+
 	async cancelProtectOrders(symbol: string, side: Side) {
 		const orders = await this.openAlgoOrders(symbol);
 		for (const item of Array.isArray(orders) ? orders : []) {

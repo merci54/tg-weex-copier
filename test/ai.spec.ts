@@ -11,6 +11,9 @@ const empty: AiOutput = {
 	action: null,
 	price: null,
 	all: false,
+	partial: false,
+	percent: null,
+	take: null,
 	reason: 'chatter'
 };
 
@@ -64,7 +67,10 @@ describe('fromAi', () => {
 			action: 'BREAKEVEN',
 			symbol: null,
 			price: null,
-			all: false
+			all: false,
+			partial: false,
+			percent: null,
+			take: null
 		});
 	});
 
@@ -117,7 +123,10 @@ describe('combine', () => {
 			action: 'CLOSE',
 			symbol: null,
 			price: null,
-			all: false
+			all: false,
+			partial: false,
+			percent: null,
+			take: null
 		};
 		const combined = combine(update, { kind: 'none', reason: 'AI: story' });
 		expect(combined.result.kind).toBe('none');
@@ -130,7 +139,10 @@ describe('combine', () => {
 			action: 'CLOSE',
 			symbol: null,
 			price: null,
-			all: false
+			all: false,
+			partial: false,
+			percent: null,
+			take: null
 		};
 		const combined = combine(close, { ...close, action: 'BREAKEVEN' });
 		expect(combined.result.kind).toBe('none');

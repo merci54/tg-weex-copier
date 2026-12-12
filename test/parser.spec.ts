@@ -219,12 +219,81 @@ describe('parseMessage: community updates', () => {
 	});
 
 	it.each([
-		'Закрыл 40%',
 		'Стоп в бу пока не ставлю',
 		'Можно закрыть в бу перед новостями. Я держу',
 		'Первая🆗',
 		'Стоп❌'
 	])('ignores "%s"', text => {
 		expect(parseMessage(text).kind).toBe('none');
+	});
+});
+
+describe('partial fixes', () => {
+	it('reads a partial fix with breakeven', () => {
+		expect(parseMessage('Часть фикс и стоп в бу🆗')).toMatchObject({
+			kind: 'update',
+			action: 'BREAKEVEN',
+			partial: true,
+			percent: null
+		});
+	});
+
+	it('reads a percent fix with breakeven', () => {
+		expect(parseMessage('Фикс 50% и стоп в бу')).toMatchObject({
+			action: 'BREAKEVEN',
+			partial: true,
+			percent: 50
+		});
+	});
+
+	it('reads a partial fix alone', () => {
+		expect(parseMessage('Закрыл 40%')).toMatchObject({
+			action: 'PARTIAL',
+			partial: true,
+			percent: 40
+		});
+	});
+
+	it('reads which take is fixed', () => {
+		expect(parseMessage('Фиксирую второй тейк по рынку🆗')).toMatchObject({
+			action: 'PARTIAL',
+			take: 2
+		});
+	});
+
+	it.each([
+		'Сутки ждать, чтоб получить 2% чистого… отвратительная монета',
+		'Это часть пути😂',
+		'50% маржи на рынок, 50% на лимитку'
+	])('does not take "%s" as a fix', text => {
+		expect(parseMessage(text).kind).toBe('none');
+	});
+
+	it.each(['Отменил лимитку', 'Лимитку снимаю, цена улетела'])(
+		'reads "%s" as a cancelled entry',
+		text => {
+			expect(parseMessage(text)).toMatchObject({ action: 'CANCEL_ENTRY' });
+		}
+	);
+
+	it('keeps a stop move next to a cancelled limit', () => {
+		expect(parseMessage('Лимит отменил, стоп ставлю на 31.1')).toMatchObject({
+			action: 'MOVE_STOP',
+			price: 31.1
+		});
+	});
+
+	it('keeps a full close as a close', () => {
+		expect(parseMessage('Закрыл полностью')).toMatchObject({
+			action: 'CLOSE',
+			partial: false
+		});
+	});
+
+	it('keeps plain breakeven without a fix', () => {
+		expect(parseMessage('Стоп в бу')).toMatchObject({
+			action: 'BREAKEVEN',
+			partial: false
+		});
 	});
 });
