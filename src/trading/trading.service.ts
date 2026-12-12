@@ -1,3 +1,4 @@
+import { openMessage } from './messages';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
@@ -220,12 +221,18 @@ export class TradingService {
 			data: { status: 'OPENED' }
 		});
 		await this.notifier.send(
-			[
-				`🟢 ${signal.side} ${symbol} x${leverage.leverage}`,
-				`${useMarket ? 'market' : `limit ${entry}`}, qty ${qty}, stop ${signal.stop}`,
-				`risk $${riskUsd}, margin $${leverage.margin.toFixed(2)}`,
-				`targets ${signal.targets.join(' / ')}`
-			].join('\n')
+			openMessage({
+				side: signal.side,
+				symbol,
+				leverage: leverage.leverage,
+				market: useMarket,
+				entry,
+				stop: signal.stop,
+				qty,
+				riskUsd,
+				margin: leverage.margin.toNumber(),
+				targets: signal.targets
+			})
 		);
 	}
 
@@ -407,7 +414,7 @@ export class TradingService {
 			}
 		});
 		await this.notifier.send(
-			`✂️ ${position.symbol}: author fixed ${percent ? `${percent}%` : take ? `take ${take}` : 'a part'}, closing ${qty.toString()} by market`
+			`✂️ ${position.symbol}: author fixed ${percent ? `${percent}%` : take ? `take ${take}` : 'a part'}, closing ${qty.toString()} of ${remaining.toString()} by market`
 		);
 	}
 

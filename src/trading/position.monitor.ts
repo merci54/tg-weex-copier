@@ -1,3 +1,4 @@
+import { closeMessage, fillMessage, partMessage } from './messages';
 import {
 	Inject,
 	Injectable,
@@ -189,7 +190,7 @@ export class PositionMonitor
 			stepFromPrecision(info.quantityPrecision),
 			info.minQty
 		);
-		const placed: string[] = [];
+		const placed: { qty: string; price: number }[] = [];
 		for (const [index, part] of parts.entries()) {
 			const target = targets[index];
 			if (target === undefined || part.lte(0)) continue;
@@ -213,7 +214,7 @@ export class PositionMonitor
 						status: 'NEW'
 					}
 				});
-				placed.push(`${part.toString()} @ ${target}`);
+				placed.push({ qty: part.toString(), price: target });
 			} catch (error) {
 				await this.notifier.send(
 					`⚠️ ${position.symbol}: take ${index + 1} failed, ${(error as Error).message}`
@@ -222,7 +223,14 @@ export class PositionMonitor
 		}
 
 		await this.notifier.send(
-			`✅ ${position.side} ${position.symbol} filled @ ${entryPrice}, qty ${qty.toString()}\ntakes: ${placed.join(', ') || 'none'}`
+			fillMessage({
+				side: position.side,
+				symbol: position.symbol,
+				entry: Number(entryPrice),
+				qty: qty.toString(),
+				stop: Number(position.stopPrice),
+				takes: placed
+			})
 		);
 	}
 
@@ -250,9 +258,18 @@ export class PositionMonitor
 					closedAt: new Date()
 				}
 			});
-			const icon = total.gte(0) ? '💰' : '🩸';
 			await this.notifier.send(
-				`${icon} ${position.symbol} closed: ${total.toFixed(2)}$ (${resultR.toFixed(2)}R)`
+				closeMessage({
+					side: position.side,
+					symbol: position.symbol,
+					entry: Number(entry),
+					exit: price,
+					total: total.toNumber(),
+					riskUsd: Number(position.riskUsd),
+					heldMs: position.openedAt
+						? Date.now() - position.openedAt.getTime()
+						: null
+				})
 			);
 			return;
 		}
@@ -261,16 +278,14 @@ export class PositionMonitor
 		if (size.gte(remaining)) return;
 
 		const closed = remaining.minus(size);
+		const partPnl = pnl(position.side, entry, price, closed);
 		const data: Prisma.PositionUpdateInput = {
 			remainingQty: size.toString(),
-			pnlUsd: realized
-				.plus(pnl(position.side, entry, price, closed))
-				.toDecimalPlaces(8)
-				.toString()
+			pnlUsd: realized.plus(partPnl).toDecimalPlaces(8).toString()
 		};
 		const inProfit =
 			position.side === 'LONG' ? price > Number(entry) : price < Number(entry);
-		let message = `🎯 ${position.symbol}: closed ${closed.toString()} @ ~${price}`;
+		let note = '';
 
 		if (position.status === 'OPEN' && inProfit) {
 			data.status = 'TP1_HIT';
@@ -289,13 +304,25 @@ export class PositionMonitor
 				try {
 					await this.exchange.moveStop(position.slOrderId, trigger);
 					data.stopPrice = trigger;
-					message += `, stop moved to breakeven ${trigger}`;
+					note = `stop moved to breakeven ${trigger}`;
 				} catch (error) {
-					message += `, could not move stop: ${(error as Error).message}`;
+					note = `could not move stop: ${(error as Error).message}`;
 				}
 			}
 		}
 		await this.prisma.position.update({ where: { id: position.id }, data });
-		await this.notifier.send(message);
+		await this.notifier.send(
+			partMessage({
+				symbol: position.symbol,
+				closed: closed.toNumber(),
+				total: Number(position.qty),
+				left: size.toNumber(),
+				price,
+				partPnl: partPnl.toNumber(),
+				realized: realized.plus(partPnl).toNumber(),
+				riskUsd: Number(position.riskUsd),
+				note
+			})
+		);
 	}
 }
