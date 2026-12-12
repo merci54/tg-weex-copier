@@ -1,0 +1,178 @@
+import { INestApplication } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import { AppModule } from '../src/app.module';
+import { MESSAGE_RECEIVED } from '../src/common/events';
+import { EXCHANGE } from '../src/exchange/exchange.types';
+import { PaperExchange } from '../src/exchange/paper.exchange';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { setupApp } from '../src/setup';
+import { PositionMonitor } from '../src/trading/position.monitor';
+
+describe('App (e2e)', () => {
+	let app: INestApplication;
+	let prisma: PrismaService;
+	let token: string;
+	let price = 2000;
+	const tgId = BigInt(-Date.now());
+
+	const exchange = new PaperExchange(
+		{
+			symbolInfo: async symbol => ({
+				symbol,
+				pricePrecision: 2,
+				quantityPrecision: 3,
+				minQty: 0.001,
+				maxLeverage: 100,
+				takerFee: 0.0008
+			}),
+			lastPrice: async () => price
+		},
+		100
+	);
+
+	beforeAll(async () => {
+		const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+			.overrideProvider(EXCHANGE)
+			.useValue(exchange)
+			.compile();
+		app = setupApp(moduleRef.createNestApplication());
+		await app.init();
+		prisma = app.get(PrismaService);
+		await prisma.setting.deleteMany({ where: { key: 'paused' } });
+	});
+
+	afterAll(async () => {
+		const channel = await prisma.channel.findUnique({ where: { tgId } });
+		if (channel) {
+			const signals = await prisma.signal.findMany({
+				where: { channelId: channel.id }
+			});
+			const positions = await prisma.position.findMany({
+				where: { signalId: { in: signals.map(s => s.id) } }
+			});
+			await prisma.order.deleteMany({
+				where: { positionId: { in: positions.map(p => p.id) } }
+			});
+			await prisma.position.deleteMany({
+				where: { id: { in: positions.map(p => p.id) } }
+			});
+			await prisma.signal.deleteMany({ where: { channelId: channel.id } });
+			await prisma.rawMessage.deleteMany({ where: { channelId: channel.id } });
+			await prisma.channel.delete({ where: { id: channel.id } });
+		}
+		await app.close();
+	});
+
+	it('GET /health is public', () => {
+		return request(app.getHttpServer()).get('/health').expect(200);
+	});
+
+	it('GET /signals without token is 401', () => {
+		return request(app.getHttpServer()).get('/signals').expect(401);
+	});
+
+	it('GET /stats/channels without token is 401', () => {
+		return request(app.getHttpServer()).get('/stats/channels').expect(401);
+	});
+
+	it('POST /auth/login with wrong password is 401', () => {
+		return request(app.getHttpServer())
+			.post('/auth/login')
+			.send({ password: 'wrong' })
+			.expect(401);
+	});
+
+	it('POST /auth/login gives a token', async () => {
+		const response = await request(app.getHttpServer())
+			.post('/auth/login')
+			.send({ password: process.env.ADMIN_PASSWORD })
+			.expect(200);
+		token = response.body.accessToken;
+		expect(token).toBeDefined();
+	});
+
+	it('GET /signals with token is 200', () => {
+		return request(app.getHttpServer())
+			.get('/signals?limit=5')
+			.set('Authorization', `Bearer ${token}`)
+			.expect(200);
+	});
+
+	it('copies a signal through the whole pipeline', async () => {
+		const channel = await prisma.channel.create({
+			data: { tgId, title: 'e2e channel' }
+		});
+		const events = app.get(EventEmitter2);
+		await events.emitAsync(MESSAGE_RECEIVED, {
+			channelId: channel.id,
+			messageId: 1n,
+			text: '#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080, 2120',
+			postedAt: new Date(),
+			edited: false
+		});
+
+		const signal = await prisma.signal.findFirstOrThrow({
+			where: { channelId: channel.id },
+			include: { position: true }
+		});
+		expect(signal.status).toBe('OPENED');
+		expect(signal.position?.status).toBe('PENDING');
+
+		const monitor = app.get(PositionMonitor);
+		await monitor.tick();
+		let position = await prisma.position.findUniqueOrThrow({
+			where: { signalId: signal.id },
+			include: { orders: true }
+		});
+		expect(position.status).toBe('OPEN');
+		expect(position.orders.filter(o => o.kind === 'TAKE_PROFIT')).toHaveLength(
+			3
+		);
+
+		price = 2045;
+		await monitor.tick();
+		position = await prisma.position.findUniqueOrThrow({
+			where: { signalId: signal.id },
+			include: { orders: true }
+		});
+		expect(position.status).toBe('TP1_HIT');
+		expect(Number(position.stopPrice)).toBeGreaterThan(2000);
+
+		price = 2001;
+		await monitor.tick();
+		position = await prisma.position.findUniqueOrThrow({
+			where: { signalId: signal.id },
+			include: { orders: true }
+		});
+		expect(position.status).toBe('CLOSED');
+		expect(Number(position.pnlUsd)).toBeGreaterThan(0);
+
+		const stats = await request(app.getHttpServer())
+			.get('/stats/channels')
+			.set('Authorization', `Bearer ${token}`)
+			.expect(200);
+		const row = stats.body.find(
+			(item: { id: number }) => item.id === channel.id
+		);
+		expect(row.closed).toBe(1);
+	});
+
+	it('skips a duplicate message and a bad signal', async () => {
+		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
+		const events = app.get(EventEmitter2);
+		await events.emitAsync(MESSAGE_RECEIVED, {
+			channelId: channel.id,
+			messageId: 2n,
+			text: '#ETH SHORT\nВход: 2000\nСтоп: 1950\nЦели: 1900',
+			postedAt: new Date(),
+			edited: false
+		});
+		const bad = await prisma.signal.findFirstOrThrow({
+			where: { channelId: channel.id, messageId: 2n }
+		});
+		expect(bad.status).toBe('SKIPPED');
+		expect(bad.skipReason).toMatch(/wrong side/);
+	});
+});
