@@ -3,6 +3,7 @@ import {
 	breakevenPrice,
 	formatQty,
 	chooseLeverage,
+	marginBudget,
 	maxSafeLeverage,
 	pnl,
 	positionSize,
@@ -81,6 +82,38 @@ describe('leverage', () => {
 			maxLeverage: 20
 		});
 		expect(result).toMatchObject({ ok: true, leverage: 14 });
+	});
+
+	it('takes more leverage so margin is left for other positions', () => {
+		const result = chooseLeverage({
+			entry: 47700,
+			stop: 46700,
+			qty: 0.027,
+			availableUsd: 1000,
+			maxMarginShare: 0.3,
+			maxLeverage: 200,
+			freeSlots: 10
+		});
+		expect(result).toMatchObject({ ok: true, leverage: 15 });
+		if (result.ok) expect(result.margin.toNumber()).toBeLessThan(90);
+	});
+
+	it('gives the last free slots a bigger share', () => {
+		expect(marginBudget(700, 0.3, 7).toNumber()).toBe(90);
+		expect(marginBudget(700, 0.3, 1).toNumber()).toBe(210);
+	});
+
+	it('still refuses when the stop is too close to liquidation', () => {
+		const result = chooseLeverage({
+			entry: 100,
+			stop: 90,
+			qty: 30,
+			availableUsd: 1000,
+			maxMarginShare: 0.3,
+			maxLeverage: 200,
+			freeSlots: 10
+		});
+		expect(result.ok).toBe(false);
 	});
 
 	it('refuses when margin does not fit', () => {

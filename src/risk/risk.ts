@@ -4,6 +4,7 @@ export type Num = number | string | Decimal;
 
 const MAINTENANCE_MARGIN = new Decimal('0.005');
 const LIQUIDATION_BUFFER = new Decimal('1.5');
+const MARGIN_RESERVE = new Decimal('0.9');
 
 export function stepFromPrecision(precision: number) {
 	return new Decimal(10).pow(-precision);
@@ -61,6 +62,17 @@ export interface LeverageInput {
 	availableUsd: Num;
 	maxMarginShare: Num;
 	maxLeverage: number;
+	freeSlots?: number;
+}
+
+export function marginBudget(
+	availableUsd: Num,
+	maxMarginShare: Num,
+	freeSlots = 1
+) {
+	const available = new Decimal(availableUsd);
+	const perSlot = available.mul(MARGIN_RESERVE).div(Math.max(1, freeSlots));
+	return Decimal.min(available.mul(maxMarginShare), perSlot);
 }
 
 export function maxSafeLeverage(entry: Num, stop: Num) {
@@ -74,7 +86,11 @@ export function maxSafeLeverage(entry: Num, stop: Num) {
 
 export function chooseLeverage(input: LeverageInput) {
 	const notional = new Decimal(input.qty).mul(input.entry);
-	const budget = new Decimal(input.availableUsd).mul(input.maxMarginShare);
+	const budget = marginBudget(
+		input.availableUsd,
+		input.maxMarginShare,
+		input.freeSlots
+	);
 	const limit = Math.min(
 		input.maxLeverage,
 		maxSafeLeverage(input.entry, input.stop)
