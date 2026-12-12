@@ -8,3 +8,9 @@ dist/
 .DS_Store
 
 CLAUDE.md
+course/
+*.tsbuildinfo
+src/generated/
+coverage/
+sessions/
+fixtures/

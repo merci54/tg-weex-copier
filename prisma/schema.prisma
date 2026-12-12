@@ -1,0 +1,139 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Side {
+  LONG
+  SHORT
+}
+
+enum SignalStatus {
+  NEW
+  SKIPPED
+  OPENED
+  FAILED
+}
+
+enum PositionStatus {
+  PENDING
+  OPEN
+  TP1_HIT
+  CLOSED
+  CANCELLED
+  FAILED
+}
+
+enum OrderKind {
+  ENTRY
+  STOP_LOSS
+  TAKE_PROFIT
+  CLOSE
+}
+
+model Channel {
+  id                Int          @id @default(autoincrement())
+  tgId              BigInt       @unique @map("tg_id")
+  username          String?
+  title             String
+  enabled           Boolean      @default(true)
+  takeSplit         Json?        @map("take_split")
+  breakevenAfterTp1 Boolean      @default(true) @map("breakeven_after_tp1")
+  createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  rawMessages       RawMessage[]
+  signals           Signal[]
+
+  @@map("channels")
+}
+
+model RawMessage {
+  id         Int       @id @default(autoincrement())
+  channelId  Int       @map("channel_id")
+  messageId  BigInt    @map("message_id")
+  version    Int       @default(1)
+  text       String
+  postedAt   DateTime  @map("posted_at") @db.Timestamptz
+  editedAt   DateTime? @map("edited_at") @db.Timestamptz
+  receivedAt DateTime  @default(now()) @map("received_at") @db.Timestamptz
+  channel    Channel   @relation(fields: [channelId], references: [id])
+
+  @@unique([channelId, messageId, version])
+  @@map("raw_messages")
+}
+
+model Signal {
+  id         Int          @id @default(autoincrement())
+  channelId  Int          @map("channel_id")
+  messageId  BigInt       @map("message_id")
+  symbol     String
+  side       Side
+  entry      Decimal?     @db.Decimal(20, 8)
+  stop       Decimal      @db.Decimal(20, 8)
+  targets    Json
+  status     SignalStatus @default(NEW)
+  skipReason String?      @map("skip_reason")
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  channel    Channel      @relation(fields: [channelId], references: [id])
+  position   Position?
+
+  @@unique([channelId, messageId])
+  @@index([channelId, createdAt])
+  @@map("signals")
+}
+
+model Position {
+  id           Int            @id @default(autoincrement())
+  signalId     Int            @unique @map("signal_id")
+  symbol       String
+  side         Side
+  qty          Decimal        @db.Decimal(28, 10)
+  remainingQty Decimal        @map("remaining_qty") @db.Decimal(28, 10)
+  entryPrice   Decimal?       @map("entry_price") @db.Decimal(20, 8)
+  stopPrice    Decimal        @map("stop_price") @db.Decimal(20, 8)
+  leverage     Int
+  riskUsd      Decimal        @map("risk_usd") @db.Decimal(20, 8)
+  status       PositionStatus @default(PENDING)
+  dryRun       Boolean        @map("dry_run")
+  entryOrderId String?        @map("entry_order_id")
+  slOrderId    String?        @map("sl_order_id")
+  pnlUsd       Decimal?       @map("pnl_usd") @db.Decimal(20, 8)
+  resultR      Decimal?       @map("result_r") @db.Decimal(10, 4)
+  openedAt     DateTime?      @map("opened_at") @db.Timestamptz
+  closedAt     DateTime?      @map("closed_at") @db.Timestamptz
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime       @updatedAt @map("updated_at") @db.Timestamptz
+  signal       Signal         @relation(fields: [signalId], references: [id])
+  orders       Order[]
+
+  @@index([status])
+  @@map("positions")
+}
+
+model Order {
+  id              Int       @id @default(autoincrement())
+  positionId      Int       @map("position_id")
+  kind            OrderKind
+  exchangeOrderId String?   @map("exchange_order_id")
+  clientOrderId   String    @unique @map("client_order_id")
+  price           Decimal?  @db.Decimal(20, 8)
+  qty             Decimal   @db.Decimal(28, 10)
+  status          String
+  raw             Json?
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  position        Position  @relation(fields: [positionId], references: [id])
+
+  @@map("orders")
+}
+
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("settings")
+}
