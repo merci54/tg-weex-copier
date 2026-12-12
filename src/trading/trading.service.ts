@@ -1,0 +1,326 @@
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
+import Decimal from 'decimal.js';
+import { AppConfig } from '../config/app.config';
+import {
+	SIGNAL_PARSED,
+	UPDATE_PARSED,
+	type SignalParsedEvent,
+	type UpdateParsedEvent
+} from '../common/events';
+import { EXCHANGE, type ExchangeClient } from '../exchange/exchange.types';
+import { validateSignal } from '../parser/signal.validator';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+	breakevenPrice,
+	formatQty,
+	chooseLeverage,
+	positionSize,
+	roundPrice,
+	stepFromPrecision
+} from '../risk/risk';
+import { SettingsService } from '../signals/settings.service';
+import { NotifierService } from '../telegram/notifier.service';
+import { ACTIVE_STATUSES, clientId } from './trading.constants';
+
+@Injectable()
+export class TradingService {
+	private readonly logger = new Logger(TradingService.name);
+
+	constructor(
+		private readonly config: AppConfig,
+		private readonly prisma: PrismaService,
+		@Inject(EXCHANGE) private readonly exchange: ExchangeClient,
+		private readonly settings: SettingsService,
+		private readonly notifier: NotifierService
+	) {}
+
+	private async skip(signalId: number, symbol: string, reason: string) {
+		await this.prisma.signal.update({
+			where: { id: signalId },
+			data: { status: 'SKIPPED', skipReason: reason }
+		});
+		await this.notifier.send(`⏭ ${symbol}: skipped, ${reason}`);
+	}
+
+	async lossToday() {
+		const start = new Date();
+		start.setHours(0, 0, 0, 0);
+		const result = await this.prisma.position.aggregate({
+			where: { status: 'CLOSED', closedAt: { gte: start } },
+			_sum: { pnlUsd: true }
+		});
+		const pnl = Number(result._sum.pnlUsd ?? 0);
+		return pnl < 0 ? -pnl : 0;
+	}
+
+	@OnEvent(SIGNAL_PARSED, { async: true, promisify: true })
+	async onSignal(event: SignalParsedEvent) {
+		try {
+			await this.open(event);
+		} catch (error) {
+			const message = (error as Error).message;
+			this.logger.error(`Signal #${event.signalId}: ${message}`);
+			await this.prisma.signal.update({
+				where: { id: event.signalId },
+				data: { status: 'FAILED', skipReason: message.slice(0, 500) }
+			});
+			await this.notifier.send(`❌ ${event.signal.symbol}: ${message}`);
+		}
+	}
+
+	private async open({ signalId, postedAt, signal }: SignalParsedEvent) {
+		const risk = this.config.risk;
+		const symbol = `${signal.symbol}USDT`;
+
+		if (await this.settings.isPaused())
+			return this.skip(signalId, symbol, 'bot is paused');
+
+		const ageMin = (Date.now() - postedAt.getTime()) / 60000;
+		if (ageMin > risk.maxSignalAgeMin) {
+			return this.skip(
+				signalId,
+				symbol,
+				`signal is ${ageMin.toFixed(1)} min old`
+			);
+		}
+
+		const info = await this.exchange.symbolInfo(symbol);
+		if (!info) return this.skip(signalId, symbol, 'not traded on WEEX');
+
+		const price = await this.exchange.lastPrice(symbol);
+		const invalid = validateSignal(signal, price, risk.maxStopDistancePct);
+		if (invalid) return this.skip(signalId, symbol, invalid);
+
+		const active = await this.prisma.position.findMany({
+			where: { status: { in: ACTIVE_STATUSES } }
+		});
+		if (active.some(position => position.symbol === symbol)) {
+			return this.skip(
+				signalId,
+				symbol,
+				'position on this symbol is already open'
+			);
+		}
+		if (active.length >= risk.maxOpenPositions) {
+			return this.skip(
+				signalId,
+				symbol,
+				`already ${active.length} open positions`
+			);
+		}
+		const loss = await this.lossToday();
+		if (loss >= risk.dailyLossLimitUsd) {
+			return this.skip(
+				signalId,
+				symbol,
+				`daily loss limit reached ($${loss.toFixed(2)})`
+			);
+		}
+
+		const useMarket =
+			signal.entry === null ||
+			(Math.abs(price - signal.entry) / signal.entry) * 100 <=
+				risk.entryTolerancePct;
+		const entry = useMarket ? price : signal.entry!;
+		const fee = Math.max(risk.feeRate, info.takerFee);
+		const size = positionSize({
+			entry,
+			stop: signal.stop,
+			riskUsd: risk.riskPerTradeUsd,
+			feeRate: fee,
+			qtyStep: stepFromPrecision(info.quantityPrecision),
+			minQty: info.minQty
+		});
+		if (size.tooSmall) {
+			return this.skip(
+				signalId,
+				symbol,
+				`risk $${risk.riskPerTradeUsd} is below min size ${info.minQty}`
+			);
+		}
+
+		const available = await this.exchange.availableUsdt();
+		const leverage = chooseLeverage({
+			entry,
+			stop: signal.stop,
+			qty: size.qty,
+			availableUsd: available,
+			maxMarginShare: risk.maxMarginShare,
+			maxLeverage: Math.min(risk.maxLeverage, info.maxLeverage)
+		});
+		if (!leverage.ok) return this.skip(signalId, symbol, leverage.reason);
+
+		const qty = formatQty(size.qty, info.quantityPrecision);
+		const position = await this.prisma.position.create({
+			data: {
+				signalId,
+				symbol,
+				side: signal.side,
+				qty,
+				remainingQty: qty,
+				entryPrice: useMarket ? null : entry,
+				stopPrice: signal.stop,
+				leverage: leverage.leverage,
+				riskUsd: risk.riskPerTradeUsd,
+				dryRun: this.config.dryRun
+			}
+		});
+
+		try {
+			await this.exchange.setLeverage(symbol, leverage.leverage);
+			const entryClientId = clientId(position.id, 'e');
+			const orderId = await this.exchange.placeEntry({
+				symbol,
+				side: signal.side,
+				qty,
+				type: useMarket ? 'MARKET' : 'LIMIT',
+				price: useMarket
+					? undefined
+					: roundPrice(entry, info.pricePrecision).toString(),
+				stopPrice: roundPrice(signal.stop, info.pricePrecision).toString(),
+				clientOrderId: entryClientId
+			});
+			await this.prisma.order.create({
+				data: {
+					positionId: position.id,
+					kind: 'ENTRY',
+					exchangeOrderId: orderId,
+					clientOrderId: entryClientId,
+					price: useMarket ? null : entry,
+					qty,
+					status: 'NEW'
+				}
+			});
+			await this.prisma.position.update({
+				where: { id: position.id },
+				data: { entryOrderId: orderId }
+			});
+		} catch (error) {
+			await this.prisma.position.update({
+				where: { id: position.id },
+				data: { status: 'FAILED' }
+			});
+			throw error;
+		}
+
+		await this.prisma.signal.update({
+			where: { id: signalId },
+			data: { status: 'OPENED' }
+		});
+		await this.notifier.send(
+			[
+				`🟢 ${signal.side} ${symbol} x${leverage.leverage}`,
+				`${useMarket ? 'market' : `limit ${entry}`}, qty ${qty}, stop ${signal.stop}`,
+				`risk $${risk.riskPerTradeUsd}, margin $${leverage.margin.toFixed(2)}`,
+				`targets ${signal.targets.join(' / ')}`
+			].join('\n')
+		);
+	}
+
+	@OnEvent(UPDATE_PARSED, { async: true, promisify: true })
+	async onUpdate({ channelId, update }: UpdateParsedEvent) {
+		const positions = await this.prisma.position.findMany({
+			where: {
+				status: { in: ACTIVE_STATUSES },
+				signal: { channelId },
+				...(update.symbol ? { symbol: `${update.symbol}USDT` } : {})
+			},
+			orderBy: { createdAt: 'desc' }
+		});
+		if (!positions.length) return;
+		if (positions.length > 1) {
+			await this.notifier.send(
+				`⚠️ Channel update "${update.action}" matches ${positions.length} positions, do it by hand`
+			);
+			return;
+		}
+		const position = positions[0]!;
+		try {
+			if (update.action === 'CLOSE') {
+				await this.close(position.id, 'channel said close');
+			} else if (update.action === 'BREAKEVEN') {
+				await this.moveStopToBreakeven(position.id);
+			} else if (update.price !== null) {
+				await this.moveStop(position.id, update.price);
+			}
+		} catch (error) {
+			await this.notifier.send(
+				`❌ ${position.symbol} ${update.action}: ${(error as Error).message}`
+			);
+		}
+	}
+
+	async moveStop(positionId: number, price: number) {
+		const position = await this.prisma.position.findUniqueOrThrow({
+			where: { id: positionId }
+		});
+		if (!position.slOrderId) throw new Error('stop order is not known yet');
+		const info = await this.exchange.symbolInfo(position.symbol);
+		const last = await this.exchange.lastPrice(position.symbol);
+		const valid = position.side === 'LONG' ? price < last : price > last;
+		if (!valid)
+			throw new Error(`new stop ${price} is past the market price ${last}`);
+		const trigger = roundPrice(price, info?.pricePrecision ?? 8).toString();
+		await this.exchange.moveStop(position.slOrderId, trigger);
+		await this.prisma.position.update({
+			where: { id: positionId },
+			data: { stopPrice: trigger }
+		});
+		await this.notifier.send(`🛡 ${position.symbol}: stop moved to ${trigger}`);
+	}
+
+	async moveStopToBreakeven(positionId: number) {
+		const position = await this.prisma.position.findUniqueOrThrow({
+			where: { id: positionId }
+		});
+		if (!position.entryPrice) throw new Error('entry price is not known yet');
+		const price = breakevenPrice(
+			position.side,
+			position.entryPrice.toString(),
+			this.config.risk.feeRate
+		);
+		await this.moveStop(positionId, price.toNumber());
+	}
+
+	async close(positionId: number, reason: string) {
+		const position = await this.prisma.position.findUniqueOrThrow({
+			where: { id: positionId }
+		});
+		if (position.status === 'PENDING') {
+			if (position.entryOrderId) {
+				await this.exchange.cancelOrder(position.symbol, position.entryOrderId);
+			}
+			await this.prisma.position.update({
+				where: { id: positionId },
+				data: { status: 'CANCELLED', closedAt: new Date() }
+			});
+			await this.notifier.send(
+				`🚫 ${position.symbol}: entry cancelled, ${reason}`
+			);
+			return;
+		}
+		const remaining = new Decimal(position.remainingQty.toString());
+		if (remaining.lte(0)) return;
+		const closeClientId = clientId(position.id, 'c');
+		const orderId = await this.exchange.closePosition(
+			position.symbol,
+			position.side,
+			remaining.toString(),
+			closeClientId
+		);
+		await this.prisma.order.create({
+			data: {
+				positionId,
+				kind: 'CLOSE',
+				exchangeOrderId: orderId,
+				clientOrderId: closeClientId,
+				qty: remaining.toString(),
+				status: 'NEW'
+			}
+		});
+		await this.notifier.send(
+			`🔴 ${position.symbol}: closing by market, ${reason}`
+		);
+	}
+}
