@@ -9,6 +9,7 @@ import {
 	roundDown,
 	splitQty,
 	stepFromPrecision,
+	riskAmount,
 	takeSplit
 } from '../src/risk/risk';
 
@@ -147,5 +148,16 @@ describe('negative quantity precision', () => {
 		expect(qty.toNumber()).toBe(550);
 		expect(formatQty(qty, -1)).toBe('550');
 		expect(formatQty('0.12345', 3)).toBe('0.123');
+	});
+});
+
+describe('riskAmount', () => {
+	it('uses a percent of the balance when set', () => {
+		expect(riskAmount({ pct: 2, usd: 50, balance: 1000 })).toBe(20);
+		expect(riskAmount({ pct: 1, usd: 50, balance: 123.456 })).toBe(1.23);
+	});
+
+	it('uses fixed dollars when percent is off', () => {
+		expect(riskAmount({ pct: 0, usd: 50, balance: 1000 })).toBe(50);
 	});
 });

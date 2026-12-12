@@ -148,3 +148,18 @@ export function breakevenPrice(
 		? e.mul(buffer.plus(1))
 		: e.mul(new Decimal(1).minus(buffer));
 }
+
+export function riskAmount(input: {
+	pct: number;
+	usd: number;
+	balance: number;
+}) {
+	if (input.pct > 0) {
+		return new Decimal(input.balance)
+			.mul(input.pct)
+			.div(100)
+			.toDecimalPlaces(2, Decimal.ROUND_DOWN)
+			.toNumber();
+	}
+	return input.usd;
+}

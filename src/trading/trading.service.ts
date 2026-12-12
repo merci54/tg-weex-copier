@@ -15,6 +15,7 @@ import {
 	breakevenPrice,
 	formatQty,
 	chooseLeverage,
+	riskAmount,
 	positionSize,
 	roundPrice,
 	stepFromPrecision
@@ -124,10 +125,19 @@ export class TradingService {
 				risk.entryTolerancePct;
 		const entry = useMarket ? price : signal.entry!;
 		const fee = Math.max(risk.feeRate, info.takerFee);
+		const available = await this.exchange.availableUsdt();
+		const riskUsd = riskAmount({
+			pct: risk.riskPerTradePct,
+			usd: risk.riskPerTradeUsd,
+			balance: available
+		});
+		if (riskUsd <= 0) {
+			return this.skip(signalId, symbol, 'no balance to risk');
+		}
 		const size = positionSize({
 			entry,
 			stop: signal.stop,
-			riskUsd: risk.riskPerTradeUsd,
+			riskUsd,
 			feeRate: fee,
 			qtyStep: stepFromPrecision(info.quantityPrecision),
 			minQty: info.minQty
@@ -136,11 +146,10 @@ export class TradingService {
 			return this.skip(
 				signalId,
 				symbol,
-				`risk $${risk.riskPerTradeUsd} is below min size ${info.minQty}`
+				`risk $${riskUsd} is below min size ${info.minQty}`
 			);
 		}
 
-		const available = await this.exchange.availableUsdt();
 		const leverage = chooseLeverage({
 			entry,
 			stop: signal.stop,
@@ -162,7 +171,7 @@ export class TradingService {
 				entryPrice: useMarket ? null : entry,
 				stopPrice: signal.stop,
 				leverage: leverage.leverage,
-				riskUsd: risk.riskPerTradeUsd,
+				riskUsd,
 				dryRun: this.config.dryRun
 			}
 		});
@@ -212,7 +221,7 @@ export class TradingService {
 			[
 				`🟢 ${signal.side} ${symbol} x${leverage.leverage}`,
 				`${useMarket ? 'market' : `limit ${entry}`}, qty ${qty}, stop ${signal.stop}`,
-				`risk $${risk.riskPerTradeUsd}, margin $${leverage.margin.toFixed(2)}`,
+				`risk $${riskUsd}, margin $${leverage.margin.toFixed(2)}`,
 				`targets ${signal.targets.join(' / ')}`
 			].join('\n')
 		);

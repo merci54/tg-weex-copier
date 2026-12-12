@@ -86,6 +86,7 @@ export class AppConfig {
 	get risk() {
 		return {
 			riskPerTradeUsd: this.num('RISK_PER_TRADE_USD', 1),
+			riskPerTradePct: this.num('RISK_PER_TRADE_PCT', 0),
 			feeRate: this.num('FEE_RATE', 0.0008),
 			maxLeverage: this.num('MAX_LEVERAGE', 20),
 			maxOpenPositions: this.num('MAX_OPEN_POSITIONS', 3),
