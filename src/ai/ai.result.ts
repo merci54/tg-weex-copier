@@ -1,0 +1,114 @@
+import { z } from 'zod';
+import type { ParseResult, ParsedSignal } from '../parser/signal.types';
+
+export const AiOutput = z.object({
+	kind: z.enum(['signal', 'update', 'none']),
+	symbol: z.string().nullable(),
+	side: z.enum(['LONG', 'SHORT']).nullable(),
+	entry: z.number().nullable(),
+	stop: z.number().nullable(),
+	targets: z.array(z.number()),
+	action: z.enum(['BREAKEVEN', 'CLOSE', 'MOVE_STOP']).nullable(),
+	price: z.number().nullable(),
+	all: z.boolean(),
+	reason: z.string()
+});
+
+export type AiOutput = z.infer<typeof AiOutput>;
+
+export interface Combined {
+	result: ParseResult;
+	source: 'parser' | 'ai' | 'both';
+	conflict: string | null;
+}
+
+function cleanSymbol(value: string | null) {
+	if (!value) return null;
+	const symbol = value
+		.toUpperCase()
+		.replace(/[^A-Z0-9]/g, '')
+		.replace(/USDT$/, '');
+	return symbol || null;
+}
+
+export function fromAi(output: AiOutput): ParseResult {
+	if (output.kind === 'signal') {
+		const symbol = cleanSymbol(output.symbol);
+		const { side, stop, entry } = output;
+		if (!symbol || !side || !stop || stop <= 0) {
+			return { kind: 'none', reason: 'AI signal without symbol, side or stop' };
+		}
+		const targets = output.targets.filter(target =>
+			side === 'LONG' ? target > stop : target < stop
+		);
+		if (!targets.length) {
+			return { kind: 'none', reason: 'AI signal without targets' };
+		}
+		return {
+			kind: 'signal',
+			symbol,
+			side,
+			entry: entry && entry > 0 ? entry : null,
+			stop,
+			targets
+		};
+	}
+	if (output.kind === 'update' && output.action) {
+		if (output.action === 'MOVE_STOP' && !output.price) {
+			return { kind: 'none', reason: 'AI move stop without price' };
+		}
+		return {
+			kind: 'update',
+			action: output.action,
+			symbol: cleanSymbol(output.symbol),
+			price: output.action === 'MOVE_STOP' ? output.price : null,
+			all: output.all
+		};
+	}
+	return { kind: 'none', reason: `AI: ${output.reason || 'not a signal'}` };
+}
+
+function sameSignal(a: ParsedSignal, b: ParsedSignal) {
+	return (
+		a.symbol === b.symbol &&
+		a.side === b.side &&
+		Math.abs(a.stop - b.stop) / a.stop < 0.001
+	);
+}
+
+export function combine(parser: ParseResult, ai: ParseResult | null): Combined {
+	if (!ai) return { result: parser, source: 'parser', conflict: null };
+	if (parser.kind === 'signal') {
+		if (ai.kind === 'signal' && sameSignal(parser, ai)) {
+			return { result: parser, source: 'both', conflict: null };
+		}
+		return {
+			result: { kind: 'none', reason: 'parser and AI disagree' },
+			source: 'both',
+			conflict:
+				ai.kind === 'signal'
+					? `parser ${parser.side} ${parser.symbol} stop ${parser.stop}, AI ${ai.side} ${ai.symbol} stop ${ai.stop}`
+					: `parser sees ${parser.side} ${parser.symbol}, AI sees ${ai.kind}`
+		};
+	}
+	if (parser.kind === 'update') {
+		if (ai.kind === 'none') return { result: ai, source: 'ai', conflict: null };
+		if (ai.kind === 'update' && ai.action === parser.action) {
+			return {
+				result: { ...ai, price: ai.price ?? parser.price },
+				source: 'both',
+				conflict: null
+			};
+		}
+		return {
+			result: { kind: 'none', reason: 'parser and AI disagree' },
+			source: 'both',
+			conflict: `parser says ${parser.action}, AI says ${ai.kind === 'update' ? ai.action : ai.kind}`
+		};
+	}
+	return {
+		result: ai,
+		source: ai.kind === 'none' ? 'both' : 'ai',
+		conflict: null
+	};
+}

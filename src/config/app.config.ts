@@ -67,6 +67,13 @@ export class AppConfig {
 		};
 	}
 
+	get ai() {
+		return {
+			apiKey: this.str('ANTHROPIC_API_KEY'),
+			model: this.str('AI_MODEL', 'claude-opus-5-5')
+		};
+	}
+
 	get weex() {
 		return {
 			baseUrl: this.str('WEEX_BASE_URL', 'https://api-sim.weex.com'),

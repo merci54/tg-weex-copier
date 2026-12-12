@@ -18,7 +18,8 @@
 		"tg:dump": "tsx src/scripts/tg-dump.ts",
 		"weex:check": "tsx src/scripts/weex-check.ts",
 		"rr": "tsx src/rr.ts",
-		"tg:chats": "tsx src/scripts/tg-chats.ts"
+		"tg:chats": "tsx src/scripts/tg-chats.ts",
+		"ai:check": "tsx src/scripts/ai-check.ts"
 	},
 	"repository": {
 		"type": "git",
@@ -48,6 +49,7 @@
 		"typescript": "~6.0.2"
 	},
 	"dependencies": {
+		"@anthropic-ai/sdk": "^1.20.0",
 		"@nestjs/common": "^12.6.3",
 		"@nestjs/config": "^12.1.1",
 		"@nestjs/core": "^12.6.3",
@@ -64,7 +66,8 @@
 		"pg": "^8.23.1",
 		"reflect-metadata": "^0.2.2",
 		"rxjs": "^7.8.2",
-		"teleproto": "^1.236.0"
+		"teleproto": "^1.236.0",
+		"zod": "^4.6.7"
 	},
 	"jest": {
 		"moduleFileExtensions": [
