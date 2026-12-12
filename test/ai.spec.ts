@@ -103,13 +103,13 @@ describe('combine', () => {
 		const ai = { ...signal, stop: 2.7 } as ParseResult;
 		const combined = combine(signal, ai);
 		expect(combined.result.kind).toBe('none');
-		expect(combined.conflict).toMatch(/стоп 2.7/);
+		expect(combined.conflict).toMatch(/stop 2.7/);
 	});
 
 	it('skips a signal when AI sees nothing', () => {
 		const combined = combine(signal, { kind: 'none', reason: 'AI: review' });
 		expect(combined.result.kind).toBe('none');
-		expect(combined.conflict).toMatch(/AI видит none/);
+		expect(combined.conflict).toMatch(/AI sees none/);
 	});
 
 	it('takes a signal the parser missed', () => {

@@ -128,7 +128,7 @@ describe('validateSignal', () => {
 
 	it('rejects a long with stop above entry', () => {
 		expect(validateSignal({ ...base, stop: 0.75 }, 0.72, 15)).toMatch(
-			/не с той стороны/
+			/wrong side/
 		);
 	});
 
@@ -139,17 +139,17 @@ describe('validateSignal', () => {
 			stop: 0.75,
 			targets: [0.8]
 		};
-		expect(validateSignal(short, 0.72, 15)).toMatch(/тейк/);
+		expect(validateSignal(short, 0.72, 15)).toMatch(/target/);
 	});
 
 	it('rejects a too wide stop', () => {
 		expect(validateSignal({ ...base, stop: 0.5 }, 0.72, 15)).toMatch(
-			/стоп дальше/
+			/distance/
 		);
 	});
 
 	it('rejects when price already hit the stop', () => {
-		expect(validateSignal(base, 0.68, 15)).toMatch(/уже за стопом/);
+		expect(validateSignal(base, 0.68, 15)).toMatch(/past the stop/);
 	});
 
 	it('uses market price when entry is empty', () => {

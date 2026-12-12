@@ -26,14 +26,6 @@ import { SettingsService } from '../signals/settings.service';
 import { NotifierService } from '../telegram/notifier.service';
 import { ACTIVE_STATUSES, clientId } from './trading.constants';
 
-const ACTION_NAMES: Record<string, string> = {
-	CLOSE: 'закрыть',
-	BREAKEVEN: 'стоп в бу',
-	MOVE_STOP: 'перенос стопа',
-	PARTIAL: 'частичная фиксация',
-	CANCEL_ENTRY: 'отмена лимитки'
-};
-
 @Injectable()
 export class TradingService {
 	private readonly logger = new Logger(TradingService.name);
@@ -51,7 +43,7 @@ export class TradingService {
 			where: { id: signalId },
 			data: { status: 'SKIPPED', skipReason: reason }
 		});
-		await this.notifier.send(`⏭ ${symbol}: пропуск, ${reason}`);
+		await this.notifier.send(`⏭ ${symbol}: skipped, ${reason}`);
 	}
 
 	async lossToday() {
@@ -85,19 +77,19 @@ export class TradingService {
 		const symbol = `${signal.symbol}USDT`;
 
 		if (await this.settings.isPaused())
-			return this.skip(signalId, symbol, 'бот на паузе');
+			return this.skip(signalId, symbol, 'bot is paused');
 
 		const ageMin = (Date.now() - postedAt.getTime()) / 60000;
 		if (ageMin > risk.maxSignalAgeMin) {
 			return this.skip(
 				signalId,
 				symbol,
-				`сигнал устарел, ${ageMin.toFixed(1)} мин`
+				`signal is ${ageMin.toFixed(1)} min old`
 			);
 		}
 
 		const info = await this.exchange.symbolInfo(symbol);
-		if (!info) return this.skip(signalId, symbol, 'монеты нет на WEEX');
+		if (!info) return this.skip(signalId, symbol, 'not traded on WEEX');
 
 		const price = await this.exchange.lastPrice(symbol);
 		const invalid = validateSignal(signal, price, risk.maxStopDistancePct);
@@ -107,13 +99,17 @@ export class TradingService {
 			where: { status: { in: ACTIVE_STATUSES } }
 		});
 		if (active.some(position => position.symbol === symbol)) {
-			return this.skip(signalId, symbol, 'по этой монете уже есть позиция');
+			return this.skip(
+				signalId,
+				symbol,
+				'position on this symbol is already open'
+			);
 		}
 		if (active.length >= risk.maxOpenPositions) {
 			return this.skip(
 				signalId,
 				symbol,
-				`уже открыто позиций: ${active.length}`
+				`already ${active.length} open positions`
 			);
 		}
 		const loss = await this.lossToday();
@@ -121,7 +117,7 @@ export class TradingService {
 			return this.skip(
 				signalId,
 				symbol,
-				`дневной лимит убытка исчерпан ($${loss.toFixed(2)})`
+				`daily loss limit reached ($${loss.toFixed(2)})`
 			);
 		}
 
@@ -138,7 +134,7 @@ export class TradingService {
 			balance: available
 		});
 		if (riskUsd <= 0) {
-			return this.skip(signalId, symbol, 'нет баланса для риска');
+			return this.skip(signalId, symbol, 'no balance to risk');
 		}
 		const size = positionSize({
 			entry,
@@ -152,7 +148,7 @@ export class TradingService {
 			return this.skip(
 				signalId,
 				symbol,
-				`риск $${riskUsd} меньше минимального объёма ${info.minQty}`
+				`risk $${riskUsd} is below min size ${info.minQty}`
 			);
 		}
 
@@ -226,9 +222,9 @@ export class TradingService {
 		await this.notifier.send(
 			[
 				`🟢 ${signal.side} ${symbol} x${leverage.leverage}`,
-				`${useMarket ? 'по рынку' : `лимит ${entry}`}, объём ${qty}, стоп ${signal.stop}`,
-				`риск $${riskUsd}, маржа $${leverage.margin.toFixed(2)}`,
-				`тейки ${signal.targets.join(' / ')}`
+				`${useMarket ? 'market' : `limit ${entry}`}, qty ${qty}, stop ${signal.stop}`,
+				`risk $${riskUsd}, margin $${leverage.margin.toFixed(2)}`,
+				`targets ${signal.targets.join(' / ')}`
 			].join('\n')
 		);
 	}
@@ -255,7 +251,7 @@ export class TradingService {
 			});
 			if (open) {
 				await this.notifier.send(
-					`⚠️ В канале «${ACTION_NAMES[update.action]}» без ответа на сигнал, проверь руками`
+					`⚠️ Channel says "${update.action}" without replying to a signal, check it by hand`
 				);
 			}
 			return;
@@ -263,7 +259,7 @@ export class TradingService {
 		if (!positions.length) return;
 		if (positions.length > 1 && !update.all) {
 			await this.notifier.send(
-				`⚠️ Команда «${ACTION_NAMES[update.action]}» подходит к ${positions.length} позициям, сделай руками`
+				`⚠️ Channel update "${update.action}" matches ${positions.length} positions, do it by hand`
 			);
 			return;
 		}
@@ -274,10 +270,10 @@ export class TradingService {
 				}
 				if (update.action === 'CANCEL_ENTRY') {
 					if (position.status === 'PENDING') {
-						await this.close(position.id, 'автор отменил лимитку');
+						await this.close(position.id, 'author cancelled the limit');
 					}
 				} else if (update.action === 'CLOSE') {
-					await this.close(position.id, 'автор закрыл сделку');
+					await this.close(position.id, 'channel said close');
 				} else if (update.action === 'BREAKEVEN') {
 					await this.moveStopToBreakeven(position.id);
 				} else if (update.price !== null) {
@@ -285,7 +281,7 @@ export class TradingService {
 				}
 			} catch (error) {
 				await this.notifier.send(
-					`❌ ${position.symbol}, ${ACTION_NAMES[update.action]}: ${(error as Error).message}`
+					`❌ ${position.symbol} ${update.action}: ${(error as Error).message}`
 				);
 			}
 		}
@@ -301,32 +297,30 @@ export class TradingService {
 				data: { stopPrice: price }
 			});
 			await this.notifier.send(
-				`🛡 ${position.symbol}: стоп будет ${price}, когда исполнится вход`
+				`🛡 ${position.symbol}: stop will be ${price} after the entry fills`
 			);
 			return;
 		}
-		if (!position.slOrderId) throw new Error('стоп-ордер ещё не известен');
+		if (!position.slOrderId) throw new Error('stop order is not known yet');
 		const info = await this.exchange.symbolInfo(position.symbol);
 		const last = await this.exchange.lastPrice(position.symbol);
 		const valid = position.side === 'LONG' ? price < last : price > last;
 		if (!valid)
-			throw new Error(`новый стоп ${price} уже за рыночной ценой ${last}`);
+			throw new Error(`new stop ${price} is past the market price ${last}`);
 		const trigger = roundPrice(price, info?.pricePrecision ?? 8).toString();
 		await this.exchange.moveStop(position.slOrderId, trigger);
 		await this.prisma.position.update({
 			where: { id: positionId },
 			data: { stopPrice: trigger }
 		});
-		await this.notifier.send(
-			`🛡 ${position.symbol}: стоп перенесён на ${trigger}`
-		);
+		await this.notifier.send(`🛡 ${position.symbol}: stop moved to ${trigger}`);
 	}
 
 	async moveStopToBreakeven(positionId: number) {
 		const position = await this.prisma.position.findUniqueOrThrow({
 			where: { id: positionId }
 		});
-		if (!position.entryPrice) throw new Error('цена входа ещё не известна');
+		if (!position.entryPrice) throw new Error('entry price is not known yet');
 		const price = breakevenPrice(
 			position.side,
 			position.entryPrice.toString(),
@@ -348,12 +342,12 @@ export class TradingService {
 		});
 		if (position.status === 'PENDING') {
 			await this.notifier.send(
-				`ℹ️ ${position.symbol}: автор зафиксировал часть, но вход ещё не исполнен`
+				`ℹ️ ${position.symbol}: author fixed a part, entry is not filled yet`
 			);
 			return;
 		}
 		const info = await this.exchange.symbolInfo(position.symbol);
-		if (!info) throw new Error('нет данных по монете');
+		if (!info) throw new Error('symbol info is missing');
 		const remaining = new Decimal(position.remainingQty.toString());
 		const filled = new Decimal(position.qty.toString()).minus(remaining);
 		const takes = takesLeft(
@@ -371,7 +365,7 @@ export class TradingService {
 				: takes.find(item => !item.done && !item.canceled);
 		if (take !== null && percent === null && (!target || target.done)) {
 			await this.notifier.send(
-				`ℹ️ ${position.symbol}: автор зафиксировал тейк ${take}, он уже взят`
+				`ℹ️ ${position.symbol}: author fixed take ${take}, it is already done`
 			);
 			return;
 		}
@@ -413,7 +407,7 @@ export class TradingService {
 			}
 		});
 		await this.notifier.send(
-			`✂️ ${position.symbol}: автор зафиксировал ${percent ? `${percent}%` : take ? `тейк ${take}` : 'часть'}, закрываю ${qty.toString()} по рынку`
+			`✂️ ${position.symbol}: author fixed ${percent ? `${percent}%` : take ? `take ${take}` : 'a part'}, closing ${qty.toString()} by market`
 		);
 	}
 
@@ -430,7 +424,7 @@ export class TradingService {
 				data: { status: 'CANCELLED', closedAt: new Date() }
 			});
 			await this.notifier.send(
-				`🚫 ${position.symbol}: вход отменён, ${reason}`
+				`🚫 ${position.symbol}: entry cancelled, ${reason}`
 			);
 			return;
 		}
@@ -454,7 +448,7 @@ export class TradingService {
 			}
 		});
 		await this.notifier.send(
-			`🔴 ${position.symbol}: закрываю по рынку, ${reason}`
+			`🔴 ${position.symbol}: closing by market, ${reason}`
 		);
 	}
 }

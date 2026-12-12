@@ -101,8 +101,8 @@ export function combine(parser: ParseResult, ai: ParseResult | null): Combined {
 			source: 'both',
 			conflict:
 				ai.kind === 'signal'
-					? `парсер ${parser.side} ${parser.symbol} стоп ${parser.stop}, AI ${ai.side} ${ai.symbol} стоп ${ai.stop}`
-					: `парсер видит ${parser.side} ${parser.symbol}, AI видит ${ai.kind}`
+					? `parser ${parser.side} ${parser.symbol} stop ${parser.stop}, AI ${ai.side} ${ai.symbol} stop ${ai.stop}`
+					: `parser sees ${parser.side} ${parser.symbol}, AI sees ${ai.kind}`
 		};
 	}
 	if (parser.kind === 'update') {
@@ -117,7 +117,7 @@ export function combine(parser: ParseResult, ai: ParseResult | null): Combined {
 		return {
 			result: { kind: 'none', reason: 'parser and AI disagree' },
 			source: 'both',
-			conflict: `парсер: ${parser.action}, AI: ${ai.kind === 'update' ? ai.action : ai.kind}`
+			conflict: `parser says ${parser.action}, AI says ${ai.kind === 'update' ? ai.action : ai.kind}`
 		};
 	}
 	return {

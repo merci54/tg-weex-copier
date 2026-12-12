@@ -175,7 +175,7 @@ describe('App (e2e)', () => {
 			where: { channelId: channel.id, messageId: 2n }
 		});
 		expect(bad.status).toBe('SKIPPED');
-		expect(bad.skipReason).toMatch(/не с той стороны/);
+		expect(bad.skipReason).toMatch(/wrong side/);
 	});
 	it('moves the stop when the channel replies to a signal', async () => {
 		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });

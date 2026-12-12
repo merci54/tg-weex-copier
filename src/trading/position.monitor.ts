@@ -26,12 +26,6 @@ type ActivePosition = Prisma.PositionGetPayload<{
 	include: { signal: { include: { channel: true } } };
 }>;
 
-const ORDER_STATES: Record<string, string> = {
-	CANCELED: 'отменён',
-	REJECTED: 'отклонён биржей',
-	EXPIRED: 'истёк'
-};
-
 @Injectable()
 export class PositionMonitor
 	implements OnApplicationBootstrap, OnModuleDestroy
@@ -99,7 +93,7 @@ export class PositionMonitor
 				data: { status: 'CANCELLED', closedAt: new Date() }
 			});
 			await this.notifier.send(
-				`🚫 ${position.symbol}: ордер на вход ${ORDER_STATES[state.status] ?? state.status.toLowerCase()}`
+				`🚫 ${position.symbol}: entry order ${state.status.toLowerCase()}`
 			);
 			return;
 		}
@@ -119,7 +113,7 @@ export class PositionMonitor
 			data: { status: 'CANCELLED', closedAt: new Date() }
 		});
 		await this.notifier.send(
-			`⌛ ${position.symbol}: лимитка не исполнилась за ${this.config.risk.limitOrderTtlMin} мин, снята`
+			`⌛ ${position.symbol}: limit was not filled in ${this.config.risk.limitOrderTtlMin} min, cancelled`
 		);
 	}
 
@@ -129,7 +123,7 @@ export class PositionMonitor
 		executedQty: number
 	) {
 		const info = await this.exchange.symbolInfo(position.symbol);
-		if (!info) throw new Error('нет данных по монете');
+		if (!info) throw new Error('symbol info is missing');
 		const live = await this.exchange.position(position.symbol, position.side);
 		const entryPrice =
 			avgPrice ||
@@ -163,7 +157,7 @@ export class PositionMonitor
 				});
 			} catch (error) {
 				await this.notifier.send(
-					`🚨 ${position.symbol}: не удалось поставить стоп (${(error as Error).message}), закрываю`
+					`🚨 ${position.symbol}: could not place stop (${(error as Error).message}), closing now`
 				);
 				await this.exchange.closePosition(
 					position.symbol,
@@ -222,13 +216,13 @@ export class PositionMonitor
 				placed.push(`${part.toString()} @ ${target}`);
 			} catch (error) {
 				await this.notifier.send(
-					`⚠️ ${position.symbol}: тейк ${index + 1} не выставлен, ${(error as Error).message}`
+					`⚠️ ${position.symbol}: take ${index + 1} failed, ${(error as Error).message}`
 				);
 			}
 		}
 
 		await this.notifier.send(
-			`✅ ${position.side} ${position.symbol}: вход исполнен по ${entryPrice}, объём ${qty.toString()}\nтейки: ${placed.join(', ') || 'нет'}`
+			`✅ ${position.side} ${position.symbol} filled @ ${entryPrice}, qty ${qty.toString()}\ntakes: ${placed.join(', ') || 'none'}`
 		);
 	}
 
@@ -258,7 +252,7 @@ export class PositionMonitor
 			});
 			const icon = total.gte(0) ? '💰' : '🩸';
 			await this.notifier.send(
-				`${icon} ${position.symbol} закрыта: ${total.toFixed(2)}$ (${resultR.toFixed(2)}R)`
+				`${icon} ${position.symbol} closed: ${total.toFixed(2)}$ (${resultR.toFixed(2)}R)`
 			);
 			return;
 		}
@@ -276,7 +270,7 @@ export class PositionMonitor
 		};
 		const inProfit =
 			position.side === 'LONG' ? price > Number(entry) : price < Number(entry);
-		let message = `🎯 ${position.symbol}: тейк, закрыто ${closed.toString()} по ~${price}`;
+		let message = `🎯 ${position.symbol}: closed ${closed.toString()} @ ~${price}`;
 
 		if (position.status === 'OPEN' && inProfit) {
 			data.status = 'TP1_HIT';
@@ -295,9 +289,9 @@ export class PositionMonitor
 				try {
 					await this.exchange.moveStop(position.slOrderId, trigger);
 					data.stopPrice = trigger;
-					message += `, стоп в безубыток ${trigger}`;
+					message += `, stop moved to breakeven ${trigger}`;
 				} catch (error) {
-					message += `, не удалось перенести стоп: ${(error as Error).message}`;
+					message += `, could not move stop: ${(error as Error).message}`;
 				}
 			}
 		}
