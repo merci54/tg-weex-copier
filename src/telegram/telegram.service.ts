@@ -10,6 +10,7 @@ import { StringSession } from 'teleproto/sessions';
 import { AppConfig } from '../config/app.config';
 import { MESSAGE_RECEIVED, MessageReceivedEvent } from '../common/events';
 import { PrismaService } from '../prisma/prisma.service';
+import { needsDialogs, normalizeChannel } from './channel';
 
 @Injectable()
 export class TelegramService
@@ -57,9 +58,14 @@ export class TelegramService
 		}
 		this.client = client;
 
-		for (const name of channels) {
+		const targets = channels.map(normalizeChannel);
+		if (needsDialogs(targets)) await client.getDialogs({ limit: 500 });
+		const watched: (string | number)[] = [];
+
+		for (const [index, target] of targets.entries()) {
+			const name = channels[index]!;
 			try {
-				const entity = await client.getEntity(name);
+				const entity = await client.getEntity(target);
 				const tgId = BigInt(String(entity.id));
 				const title = 'title' in entity ? String(entity.title) : name;
 				const username =
@@ -72,6 +78,7 @@ export class TelegramService
 					create: { tgId, title, username }
 				});
 				this.channels.set(String(entity.id), channel.id);
+				watched.push(target);
 				this.logger.log(`Listening ${title} (${name})`);
 			} catch (error) {
 				this.logger.error(
@@ -82,7 +89,7 @@ export class TelegramService
 
 		if (!this.channels.size) return;
 		client.updates.watch(
-			channels,
+			watched,
 			async update => {
 				if (
 					update.className !== 'UpdateNewChannelMessage' &&
