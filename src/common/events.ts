@@ -1,0 +1,25 @@
+import { ParsedSignal, ParsedUpdate } from '../parser/signal.types';
+
+export const MESSAGE_RECEIVED = 'message.received';
+export const SIGNAL_PARSED = 'signal.parsed';
+export const UPDATE_PARSED = 'update.parsed';
+
+export interface MessageReceivedEvent {
+	channelId: number;
+	messageId: bigint;
+	text: string;
+	postedAt: Date;
+	edited: boolean;
+}
+
+export interface SignalParsedEvent {
+	signalId: number;
+	channelId: number;
+	postedAt: Date;
+	signal: ParsedSignal;
+}
+
+export interface UpdateParsedEvent {
+	channelId: number;
+	update: ParsedUpdate;
+}
