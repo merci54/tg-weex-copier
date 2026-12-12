@@ -166,7 +166,7 @@ export class TelegramService
 
 	async sendToSelf(text: string) {
 		if (!this.client) return;
-		await this.client.sendMessage('me', { message: text });
+		await this.client.sendMessage('me', { message: text, parseMode: 'html' });
 	}
 
 	async onApplicationShutdown() {

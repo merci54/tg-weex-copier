@@ -1,16 +1,33 @@
+import { paperMark } from '../src/telegram/notifier.service';
 import {
+	bar,
 	closeMessage,
 	duration,
+	esc,
 	fillMessage,
 	openMessage,
 	partMessage,
-	rr
+	rr,
+	table
 } from '../src/trading/messages';
 
 describe('trade messages', () => {
 	it('counts R:R to a target', () => {
 		expect(rr(100, 95, 110)).toBe(2);
 		expect(rr(100, 105, 90)).toBe(2);
+	});
+
+	it('aligns table columns inside a pre block', () => {
+		expect(
+			table([
+				['Stop', 46700, '-2.10%'],
+				['TP1', 48700, '1.0R']
+			])
+		).toBe('<pre>Stop  46700  -2.10%\nTP1   48700  1.0R</pre>');
+	});
+
+	it('escapes html', () => {
+		expect(esc('a < b & c')).toBe('a &lt; b &amp; c');
 	});
 
 	it('shows R:R for every target on open', () => {
@@ -26,12 +43,13 @@ describe('trade messages', () => {
 			margin: 257.58,
 			targets: [48700, 49700, 50700]
 		});
-		expect(text).toContain('OPEN LONG BTCUSDT x5');
-		expect(text).toContain('stop 46700 (-2.10%)');
-		expect(text).toContain('48700 (1.0R) / 49700 (2.0R) / 50700 (3.0R)');
+		expect(text).toContain('<b>OPEN · LONG BTCUSDT</b>  x5');
+		expect(text).toMatch(/Stop\s+46700\s+-2\.10%/);
+		expect(text).toMatch(/Size\s+0\.027\s+≈ \$1,287\.90/);
+		expect(text).toMatch(/TP3\s+50700\s+3\.0R/);
 	});
 
-	it('shows R:R of placed takes on fill', () => {
+	it('shows R:R and size of placed takes on fill', () => {
 		const text = fillMessage({
 			side: 'SHORT',
 			symbol: 'ETHUSDT',
@@ -40,12 +58,13 @@ describe('trade messages', () => {
 			stop: 2050,
 			takes: [{ qty: '0.3', price: 1900 }]
 		});
-		expect(text).toContain('stop 2050 (+2.50%)');
-		expect(text).toContain('0.3 @ 1900 (2.0R)');
+		expect(text).toMatch(/Stop\s+2050\s+\+2\.50%/);
+		expect(text).toMatch(/TP1\s+1900\s+2\.0R\s+0\.3/);
 	});
 
 	it('says how much of the position was closed and what is left', () => {
 		const text = partMessage({
+			side: 'LONG',
 			symbol: 'BTCUSDT',
 			closed: 0.01,
 			total: 0.027,
@@ -56,10 +75,11 @@ describe('trade messages', () => {
 			riskUsd: 30,
 			note: 'stop moved to breakeven 47788.7'
 		});
-		expect(text).toContain('PARTIAL BTCUSDT: closed 0.01 of 0.027 (37%)');
-		expect(text).toContain('this part +$10.00 (+0.33R)');
-		expect(text).toContain('left 0.017 (63%)');
-		expect(text).toContain('stop moved to breakeven');
+		expect(text).toContain('PARTIAL · LONG BTCUSDT');
+		expect(text).toMatch(/Closed\s+0\.01 of 0\.027\s+37%/);
+		expect(text).toMatch(/Part\s+\+\$10\.00\s+\+0\.33R/);
+		expect(text).toContain('▰▰▰▰▰▰▱▱▱▱ 63% still open');
+		expect(text).toContain('🛡 stop moved to breakeven');
 	});
 
 	it('marks the whole position as closed', () => {
@@ -72,14 +92,19 @@ describe('trade messages', () => {
 			riskUsd: 30,
 			heldMs: 95 * 60000
 		});
-		expect(text).toContain(
-			'🩸 CLOSED LONG BTCUSDT, whole position: −$30.00 (-1.00R)'
-		);
-		expect(text).toContain('held 1h 35m');
+		expect(text).toContain('🩸 <b>CLOSED · LONG BTCUSDT</b>  whole position');
+		expect(text).toMatch(/Result\s+−\$30\.00\s+-1\.00R/);
+		expect(text).toMatch(/Held\s+1h 35m/);
 	});
 
-	it('formats durations', () => {
+	it('formats durations and bars', () => {
 		expect(duration(5 * 60000)).toBe('5m');
 		expect(duration(26 * 3600000)).toBe('1d 2h');
+		expect(bar(0, 1)).toBe('▱'.repeat(10));
+	});
+
+	it('marks paper trades on the first line', () => {
+		expect(paperMark('<b>A</b>\nB', true)).toBe('<b>A</b> · <i>paper</i>\nB');
+		expect(paperMark('A', false)).toBe('A');
 	});
 });

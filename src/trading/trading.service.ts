@@ -220,7 +220,7 @@ export class TradingService {
 			where: { id: signalId },
 			data: { status: 'OPENED' }
 		});
-		await this.notifier.send(
+		await this.notifier.sendHtml(
 			openMessage({
 				side: signal.side,
 				symbol,

@@ -1,5 +1,12 @@
 import { money } from '../telegram/bot.format';
 
+export function esc(text: string) {
+	return text
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;');
+}
+
 export function rr(entry: number, stop: number, target: number) {
 	const risk = Math.abs(entry - stop);
 	return risk ? Math.abs(target - entry) / risk : 0;
@@ -28,10 +35,33 @@ export function duration(ms: number) {
 	return `${rest}m`;
 }
 
-function withR(targets: number[], entry: number, stop: number) {
-	return targets.map(
-		target => `${target} (${rr(entry, stop, target).toFixed(1)}R)`
+export function bar(part: number, whole: number, size = 10) {
+	const filled = Math.min(size, Math.max(0, Math.round((part / whole) * size)));
+	return '▰'.repeat(filled) + '▱'.repeat(size - filled);
+}
+
+export function table(rows: (string | number)[][]) {
+	const widths: number[] = [];
+	for (const row of rows) {
+		row.forEach((cell, index) => {
+			widths[index] = Math.max(widths[index] ?? 0, String(cell).length);
+		});
+	}
+	const lines = rows.map(row =>
+		row
+			.map((cell, index) =>
+				index === row.length - 1
+					? String(cell)
+					: String(cell).padEnd(widths[index]!)
+			)
+			.join('  ')
+			.trimEnd()
 	);
+	return `<pre>${esc(lines.join('\n'))}</pre>`;
+}
+
+function header(icon: string, title: string, side: string, symbol: string) {
+	return `${icon} <b>${esc(title)} · ${esc(side)} ${esc(symbol)}</b>`;
 }
 
 export interface OpenInfo {
@@ -50,10 +80,19 @@ export interface OpenInfo {
 export function openMessage(info: OpenInfo) {
 	const notional = Number(info.qty) * info.entry;
 	return [
-		`🟢 OPEN ${info.side} ${info.symbol} x${info.leverage}`,
-		`entry ${info.market ? `market ~${info.entry}` : `limit ${info.entry}`}, stop ${info.stop} (${stopDistance(info.entry, info.stop)})`,
-		`size ${info.qty} (~$${notional.toFixed(2)}), margin $${info.margin.toFixed(2)}, risk $${info.riskUsd}`,
-		`targets: ${withR(info.targets, info.entry, info.stop).join(' / ') || 'none'}`
+		`${header('🟢', 'OPEN', info.side, info.symbol)}  x${info.leverage}`,
+		table([
+			['Entry', info.market ? `market ~${info.entry}` : `limit ${info.entry}`],
+			['Stop', info.stop, stopDistance(info.entry, info.stop)],
+			['Size', info.qty, `≈ ${money(notional).replace('+', '')}`],
+			['Margin', money(info.margin).replace('+', '')],
+			['Risk', money(info.riskUsd).replace('+', ''), '1R'],
+			...info.targets.map((target, index) => [
+				`TP${index + 1}`,
+				target,
+				`${rr(info.entry, info.stop, target).toFixed(1)}R`
+			])
+		])
 	].join('\n');
 }
 
@@ -67,18 +106,25 @@ export interface FillInfo {
 }
 
 export function fillMessage(info: FillInfo) {
-	const takes = info.takes.map(
-		take =>
-			`${take.qty} @ ${take.price} (${rr(info.entry, info.stop, take.price).toFixed(1)}R)`
-	);
 	return [
-		`✅ FILLED ${info.side} ${info.symbol} @ ${info.entry}, size ${info.qty}`,
-		`stop ${info.stop} (${stopDistance(info.entry, info.stop)})`,
-		`takes: ${takes.join(', ') || 'none'}`
+		header('✅', 'FILLED', info.side, info.symbol),
+		table([
+			['Entry', info.entry],
+			['Size', info.qty],
+			['Stop', info.stop, stopDistance(info.entry, info.stop)],
+			...info.takes.map((take, index) => [
+				`TP${index + 1}`,
+				take.price,
+				`${rr(info.entry, info.stop, take.price).toFixed(1)}R`,
+				take.qty
+			])
+		]),
+		...(info.takes.length ? [] : ['⚠️ no takes placed'])
 	].join('\n');
 }
 
 export interface PartInfo {
+	side: string;
 	symbol: string;
 	closed: number;
 	total: number;
@@ -93,10 +139,24 @@ export interface PartInfo {
 export function partMessage(info: PartInfo) {
 	const icon = info.partPnl >= 0 ? '🎯' : '🔻';
 	return [
-		`${icon} PARTIAL ${info.symbol}: closed ${info.closed} of ${info.total} (${share(info.closed, info.total)}%) @ ~${info.price}`,
-		`this part ${money(info.partPnl)} (${signed(info.partPnl / info.riskUsd)}R), realized ${money(info.realized)} (${signed(info.realized / info.riskUsd)}R)`,
-		`left ${info.left} (${share(info.left, info.total)}%)`,
-		...(info.note ? [info.note] : [])
+		header(icon, 'PARTIAL', info.side, info.symbol),
+		table([
+			[
+				'Closed',
+				`${info.closed} of ${info.total}`,
+				`${share(info.closed, info.total)}%`
+			],
+			['Price', `~${info.price}`],
+			['Part', money(info.partPnl), `${signed(info.partPnl / info.riskUsd)}R`],
+			[
+				'Total',
+				money(info.realized),
+				`${signed(info.realized / info.riskUsd)}R`
+			],
+			['Left', info.left, `${share(info.left, info.total)}%`]
+		]),
+		`${bar(info.left, info.total)} ${share(info.left, info.total)}% still open`,
+		...(info.note ? [`🛡 ${esc(info.note)}`] : [])
 	].join('\n');
 }
 
@@ -113,7 +173,12 @@ export interface CloseInfo {
 export function closeMessage(info: CloseInfo) {
 	const icon = info.total >= 0 ? '💰' : '🩸';
 	return [
-		`${icon} CLOSED ${info.side} ${info.symbol}, whole position: ${money(info.total)} (${signed(info.total / info.riskUsd)}R)`,
-		`entry ${info.entry} → exit ~${info.exit}${info.heldMs === null ? '' : `, held ${duration(info.heldMs)}`}`
+		`${header(icon, 'CLOSED', info.side, info.symbol)}  whole position`,
+		table([
+			['Result', money(info.total), `${signed(info.total / info.riskUsd)}R`],
+			['Entry', info.entry],
+			['Exit', `~${info.exit}`],
+			...(info.heldMs === null ? [] : [['Held', duration(info.heldMs)]])
+		])
 	].join('\n');
 }

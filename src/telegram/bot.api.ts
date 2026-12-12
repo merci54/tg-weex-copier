@@ -70,6 +70,6 @@ export class BotApi {
 	async notify(text: string) {
 		const owner = this.ownerId;
 		if (!owner) throw new Error('bot owner is unknown, set TG_BOT_OWNER_ID');
-		await this.send(owner, text);
+		await this.send(owner, text, { parse_mode: 'HTML' });
 	}
 }

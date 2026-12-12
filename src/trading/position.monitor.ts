@@ -222,7 +222,7 @@ export class PositionMonitor
 			}
 		}
 
-		await this.notifier.send(
+		await this.notifier.sendHtml(
 			fillMessage({
 				side: position.side,
 				symbol: position.symbol,
@@ -258,7 +258,7 @@ export class PositionMonitor
 					closedAt: new Date()
 				}
 			});
-			await this.notifier.send(
+			await this.notifier.sendHtml(
 				closeMessage({
 					side: position.side,
 					symbol: position.symbol,
@@ -311,8 +311,9 @@ export class PositionMonitor
 			}
 		}
 		await this.prisma.position.update({ where: { id: position.id }, data });
-		await this.notifier.send(
+		await this.notifier.sendHtml(
 			partMessage({
+				side: position.side,
 				symbol: position.symbol,
 				closed: closed.toNumber(),
 				total: Number(position.qty),
