@@ -8,7 +8,7 @@ import { setupApp } from './setup';
 async function bootstrap() {
 	const app = setupApp(await NestFactory.create(AppModule));
 	const config = app.get(AppConfig);
-	await app.listen(config.port);
+	await app.listen(config.port, config.host);
 	Logger.log(
 		`API on http://localhost:${config.port}, docs on /docs`,
 		'Bootstrap'

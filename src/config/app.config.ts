@@ -46,6 +46,10 @@ export class AppConfig {
 		return this.num('PORT', 3000);
 	}
 
+	get host() {
+		return this.str('HOST', '127.0.0.1');
+	}
+
 	get jwtSecret() {
 		return this.str('JWT_SECRET');
 	}
