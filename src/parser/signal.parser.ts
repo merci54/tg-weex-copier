@@ -4,7 +4,7 @@ const L = 'A-ZА-ЯЁ0-9';
 const word = (pattern: string) =>
 	new RegExp(`(?<![${L}])(?:${pattern})(?![${L}])`, 'u');
 
-const LONG = word('LONG|ЛОНГ|BUY|ПОКУПКА');
+const LONG = word('LONG|LONH|ЛОНГ|BUY|ПОКУПКА');
 const SHORT = word('SHORT|ШОРТ|SELL|ПРОДАЖА');
 const ENTRY = word(
 	'ВХОД|ВХОДИМ|ENTRY|ТВХ|ТОЧКА ВХОДА|ЗОНА ВХОДА|OPEN|ОТКРЫТИЕ'
@@ -21,9 +21,34 @@ const CLOSE = word(
 	'ЗАКРЫВАЕМ|ЗАКРЫВАЮ|ЗАКРЫТЬ|ЗАКРЫЛ|ЗАКРЫЛИ|ЗАКРЫТА|CLOSE|CLOSED|CLOSING|ВЫХОДИМ'
 );
 const MOVE = word(
-	'ПЕРЕНОСИМ|ПЕРЕНОС|ПЕРЕДВИГАЕМ|ДВИГАЕМ|ПОДТЯГИВАЕМ|MOVE|MOVING'
+	'ПЕРЕНОСИМ|ПЕРЕНОШУ|ПЕРЕНОС|ПЕРЕДВИГАЕМ|ДВИГАЕМ|ДВИГАЮ|ПОДТЯГИВАЕМ|ПОДТЯГИВАЮ|СТАВЛЮ|СТАВИМ|ПЕРЕСТАВЛЯЮ|MOVE|MOVING'
 );
-const NOISE = word('ПЛЕЧО|LEVERAGE|РИСК|RISK|ОБЪЁМ|ОБЪЕМ|VOLUME|ДЕПО|ДЕПОЗИТ');
+const NOISE = word(
+	'ПЛЕЧО|LEVERAGE|РИСК|RISK|РМ|ОБЪЁМ|ОБЪЕМ|VOLUME|ДЕПО[А-ЯЁ]*'
+);
+const FULL = word('ПОЛНОСТЬЮ|ВСЁ|ВСЕ|FULL|FULLY');
+const PARTIAL = /\d+\s*%|(?<![А-ЯЁ])ЧАСТ|(?<![А-ЯЁ])ФИКС/u;
+const ADVICE =
+	/(?<![А-ЯЁ])(?:МОЖНО|РЕКОМЕНД|СОВЕТУЮ|Я БЫ|ПОКА НЕ|НЕ СТАВЛЮ|НЕ ДВИГАЮ|НЕ ЗАКРЫВАЮ)/u;
+const BREAKEVEN_PHRASE =
+	/(?:СТОП|SL)[^\n]{0,20}(?<![А-ЯЁ])(?:БУ|Б\/У|БЕЗУБЫТ)|(?<![А-ЯЁ])(?:В|НА)\s+(?:БУ|Б\/У|БЕЗУБЫТОК)(?![А-ЯЁ])/u;
+const ALL_POSITIONS = /(?<![А-ЯЁ])(?:ПО\s+)?ВСЕМ\s+(?:ПОЗ|ПОЗИЦИЯМ|СДЕЛКАМ)/u;
+const TARGET_LABEL = /(?:TP|ТП|ЦЕЛЬ|TARGET)\s*№?\s*\d*/gu;
+
+const CYRILLIC_TO_LATIN: Record<string, string> = {
+	А: 'A',
+	В: 'B',
+	Е: 'E',
+	К: 'K',
+	М: 'M',
+	Н: 'H',
+	О: 'O',
+	Р: 'P',
+	С: 'C',
+	Т: 'T',
+	Х: 'X',
+	У: 'Y'
+};
 
 const STOP_WORDS = new Set([
 	'LONG',
@@ -56,8 +81,16 @@ const STOP_WORDS = new Set([
 	'VIP'
 ]);
 
+function fixMixedWords(text: string) {
+	return text.replace(/[A-ZА-ЯЁ]+/gu, token =>
+		/[A-Z]/.test(token) && /[А-ЯЁ]/u.test(token)
+			? token.replace(/[А-ЯЁ]/gu, char => CYRILLIC_TO_LATIN[char] ?? char)
+			: token
+	);
+}
+
 export function normalize(text: string) {
-	return text
+	return fixMixedWords(text.toUpperCase())
 		.replace(/(\d),(\d)/g, '$1.$2')
 		.replace(/[–—−]/g, '-')
 		.replace(/\$/g, '')
@@ -69,6 +102,7 @@ function numbers(line: string) {
 	const cleaned = line
 		.replace(/(?:TP|ТП|ЦЕЛЬ|TARGET)\s*№?\s*\d+/gu, ' ')
 		.replace(/(?:^|\s)\d+\s*[).:]\s/gu, ' ')
+		.replace(/\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\s*%/g, ' ')
 		.replace(/\d+(?:\.\d+)?\s*%/g, ' ')
 		.replace(/[XХ]\s*\d+|\d+\s*[XХ](?![A-ZА-Я])/gu, ' ');
 	return (cleaned.match(/\d+(?:\.\d+)?/g) ?? []).map(Number).filter(n => n > 0);
@@ -154,6 +188,10 @@ function parseSignal(text: string, lines: string[]): ParseResult {
 			continue;
 		}
 		if (inTargets) {
+			if (/[A-ZА-ЯЁ]/u.test(line.replace(TARGET_LABEL, ' '))) {
+				inTargets = false;
+				continue;
+			}
 			const values = numbers(line);
 			if (values.length) {
 				targets.push(...values);
@@ -164,7 +202,11 @@ function parseSignal(text: string, lines: string[]): ParseResult {
 	}
 
 	if (stop === null) return { kind: 'none', reason: 'no stop' };
-	if (!targets.length) return { kind: 'none', reason: 'no targets' };
+	const stopPrice = stop;
+	const validTargets = targets.filter(target =>
+		side === 'LONG' ? target > stopPrice : target < stopPrice
+	);
+	if (!validTargets.length) return { kind: 'none', reason: 'no targets' };
 
 	const signal: ParsedSignal = {
 		kind: 'signal',
@@ -172,7 +214,7 @@ function parseSignal(text: string, lines: string[]): ParseResult {
 		side,
 		entry,
 		stop,
-		targets: [...new Set(targets)]
+		targets: [...new Set(validTargets)]
 	};
 	return signal;
 }
@@ -181,12 +223,16 @@ function parseUpdate(text: string): ParseResult | null {
 	let action: UpdateAction | null = null;
 	let price: number | null = null;
 
-	if (STOP.test(text) && BREAKEVEN.test(text)) {
-		action = 'BREAKEVEN';
-	} else if (/В\s+(?:БУ|Б\/У|БЕЗУБЫТОК)/u.test(text)) {
-		action = 'BREAKEVEN';
-	} else if (CLOSE.test(text)) {
+	if (ADVICE.test(text)) return null;
+	const isClose = CLOSE.test(text) && (FULL.test(text) || !PARTIAL.test(text));
+
+	if (isClose) {
 		action = 'CLOSE';
+	} else if (
+		BREAKEVEN_PHRASE.test(text) ||
+		(STOP.test(text) && BREAKEVEN.test(text))
+	) {
+		action = 'BREAKEVEN';
 	} else if (STOP.test(text) && MOVE.test(text)) {
 		const value = numbers(text.replace(STOP, ' '))[0];
 		if (value !== undefined) {
@@ -195,7 +241,13 @@ function parseUpdate(text: string): ParseResult | null {
 		}
 	}
 	if (!action) return null;
-	return { kind: 'update', action, symbol: findSymbol(text), price };
+	return {
+		kind: 'update',
+		action,
+		symbol: findSymbol(text),
+		price,
+		all: ALL_POSITIONS.test(text)
+	};
 }
 
 export function parseMessage(raw: string): ParseResult {

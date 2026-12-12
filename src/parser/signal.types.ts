@@ -16,6 +16,7 @@ export interface ParsedUpdate {
 	action: UpdateAction;
 	symbol: string | null;
 	price: number | null;
+	all: boolean;
 }
 
 export interface NotParsed {

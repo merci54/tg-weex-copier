@@ -156,3 +156,75 @@ describe('validateSignal', () => {
 		expect(validateSignal({ ...base, entry: null }, 0.72, 15)).toBeNull();
 	});
 });
+
+describe('parseMessage: community format', () => {
+	const footer =
+		'\n\nРМ берите такой, чтобы потеря в случае стопа была не больше 1-3% от депозита!\nПосле первой фиксации-стоп в бу!';
+
+	it('does not take the risk line as a target', () => {
+		const signal = asSignal(
+			`AAA SHORT⬇️\n🔴Вход: рынок\n❌Стоп: 5.5\n✅Цели: 5.1; 4.8; 4.2${footer}`
+		);
+		expect(signal).toMatchObject({
+			symbol: 'AAA',
+			side: 'SHORT',
+			entry: null,
+			stop: 5.5,
+			targets: [5.1, 4.8, 4.2]
+		});
+	});
+
+	it('reads market with a reference price as market', () => {
+		const signal = asSignal(
+			`BBB LONG⬆️\n🔴Вход: рынок(12.5)\n❌Стоп: 11.9\n✅Цели: 13.1; 13.8${footer}`
+		);
+		expect(signal.entry).toBeNull();
+	});
+
+	it('reads a limit entry', () => {
+		const signal = asSignal(
+			`CCC SHORT⬇️\n🔴Вход: лимитка 0.42\n❌Стоп: 0.45\n✅Цели: 0.39; 0.35${footer}`
+		);
+		expect(signal.entry).toBe(0.42);
+	});
+
+	it('understands LONG typed with a cyrillic letter', () => {
+		const signal = asSignal(
+			`DDD LОNG⬆️\n🔴Вход: рынок\n❌Стоп: 90\n✅Цели: 95; 99${footer}`
+		);
+		expect(signal.side).toBe('LONG');
+	});
+});
+
+describe('parseMessage: community updates', () => {
+	it.each([
+		['Закрыл🆗', 'CLOSE'],
+		['Закрыл в бу, нет движения', 'CLOSE'],
+		['Закрыл полностью у второго тейка', 'CLOSE'],
+		['Принимаю решение закрыть в бу пока что', 'CLOSE'],
+		['Стоп в бу', 'BREAKEVEN'],
+		['Часть фикс и стоп в бу🆗', 'BREAKEVEN'],
+		['Фиксирую первый тейк по рынку и стоп в бу🆗', 'BREAKEVEN'],
+		['Стоп в бу двигаю, очень душат продажами', 'BREAKEVEN']
+	])('%s → %s', (text, action) => {
+		expect(parseMessage(text)).toMatchObject({ kind: 'update', action });
+	});
+
+	it('moves the stop to a price', () => {
+		expect(parseMessage('Лимит отменил, стоп ставлю на 31.1')).toMatchObject({
+			kind: 'update',
+			action: 'MOVE_STOP',
+			price: 31.1
+		});
+	});
+
+	it.each([
+		'Закрыл 40%',
+		'Стоп в бу пока не ставлю',
+		'Можно закрыть в бу перед новостями. Я держу',
+		'Первая🆗',
+		'Стоп❌'
+	])('ignores "%s"', text => {
+		expect(parseMessage(text).kind).toBe('none');
+	});
+});
