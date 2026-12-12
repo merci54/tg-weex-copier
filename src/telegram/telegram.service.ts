@@ -18,6 +18,7 @@ export class TelegramService
 {
 	private readonly logger = new Logger(TelegramService.name);
 	private client: TelegramClient | null = null;
+	selfId: string | null = null;
 	private channels = new Map<
 		string,
 		{ id: number; topics: Set<number> | null }
@@ -60,6 +61,7 @@ export class TelegramService
 			return;
 		}
 		this.client = client;
+		this.selfId = String((await client.getMe()).id);
 
 		const targets = channels.map(parseChannel);
 		if (needsDialogs(targets)) await client.getDialogs({ limit: 500 });

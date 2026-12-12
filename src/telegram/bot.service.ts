@@ -1,0 +1,265 @@
+import {
+	Inject,
+	Injectable,
+	Logger,
+	OnApplicationBootstrap,
+	OnApplicationShutdown
+} from '@nestjs/common';
+import { AppConfig } from '../config/app.config';
+import { EXCHANGE, type ExchangeClient } from '../exchange/exchange.types';
+import { PrismaService } from '../prisma/prisma.service';
+import { SettingsService } from '../signals/settings.service';
+import { channelStats, periodStats } from '../trading/stats';
+import { TradingService } from '../trading/trading.service';
+import { BotApi } from './bot.api';
+import { TelegramService } from './telegram.service';
+import {
+	formatChannels,
+	formatLast,
+	formatOpen,
+	formatStatus,
+	formatSummary
+} from './bot.format';
+
+interface Update {
+	update_id: number;
+	message?: { chat: { id: number }; from?: { id: number }; text?: string };
+}
+
+type Command =
+	'help' | 'open' | 'stats' | 'last' | 'status' | 'pause' | 'resume';
+
+const BUTTONS: Record<string, Command> = {
+	'📈 Открытые': 'open',
+	'📊 Статистика': 'stats',
+	'📜 Последние': 'last',
+	'⚙️ Статус': 'status'
+};
+
+const KEYBOARD = {
+	keyboard: [
+		[{ text: '📈 Открытые' }, { text: '📊 Статистика' }],
+		[{ text: '📜 Последние' }, { text: '⚙️ Статус' }]
+	],
+	resize_keyboard: true,
+	is_persistent: true
+};
+
+const COMMANDS = [
+	{ command: 'open', description: 'Открытые сделки' },
+	{ command: 'stats', description: 'Статистика' },
+	{ command: 'last', description: 'Последние сделки' },
+	{ command: 'status', description: 'Режим, баланс, лимиты' },
+	{ command: 'pause', description: 'Не открывать новые сделки' },
+	{ command: 'resume', description: 'Снова открывать сделки' }
+];
+
+const ACTIVE = ['PENDING', 'OPEN', 'TP1_HIT'] as const;
+
+export function commandOf(text: string): Command | null {
+	const trimmed = text.trim();
+	if (BUTTONS[trimmed]) return BUTTONS[trimmed];
+	const name = /^\/(\w+)/.exec(trimmed)?.[1]?.toLowerCase();
+	if (name === 'start' || name === 'help') return 'help';
+	return COMMANDS.some(item => item.command === name)
+		? (name as Command)
+		: null;
+}
+
+function startOfDay() {
+	const date = new Date();
+	date.setHours(0, 0, 0, 0);
+	return date;
+}
+
+@Injectable()
+export class BotService
+	implements OnApplicationBootstrap, OnApplicationShutdown
+{
+	private readonly logger = new Logger('Bot');
+	private readonly abort = new AbortController();
+	private offset = 0;
+
+	constructor(
+		private readonly config: AppConfig,
+		private readonly prisma: PrismaService,
+		private readonly bot: BotApi,
+		private readonly telegram: TelegramService,
+		private readonly settings: SettingsService,
+		private readonly trading: TradingService,
+		@Inject(EXCHANGE) private readonly exchange: ExchangeClient
+	) {}
+
+	onApplicationBootstrap() {
+		if (!this.bot.enabled) return;
+		void this.poll();
+	}
+
+	onApplicationShutdown() {
+		this.abort.abort();
+	}
+
+	private async poll() {
+		try {
+			const me = await this.bot.call<{ username: string }>('getMe', {});
+			await this.bot.call('setMyCommands', { commands: COMMANDS });
+			this.logger.log(`Bot @${me.username} is on`);
+		} catch (error) {
+			this.logger.error(`Bot is off: ${(error as Error).message}`);
+			return;
+		}
+		while (!this.abort.signal.aborted) {
+			try {
+				const updates = await this.bot.call<Update[]>(
+					'getUpdates',
+					{ offset: this.offset, timeout: 30, allowed_updates: ['message'] },
+					this.abort.signal
+				);
+				for (const update of updates) {
+					this.offset = update.update_id + 1;
+					if (update.message) await this.handle(update.message);
+				}
+			} catch (error) {
+				if (this.abort.signal.aborted) return;
+				this.logger.warn(`Bot poll failed: ${(error as Error).message}`);
+				await new Promise(resolve => setTimeout(resolve, 5000));
+			}
+		}
+	}
+
+	private async handle(message: NonNullable<Update['message']>) {
+		const from = String(message.from?.id ?? '');
+		const owner = this.bot.ownerId;
+		if (!owner || from !== owner) {
+			this.logger.warn(`Ignored a message from ${from}`);
+			return;
+		}
+		const command = commandOf(message.text ?? '');
+		if (!command) return;
+		try {
+			const text = await this.answer(command);
+			await this.bot.send(String(message.chat.id), text, {
+				reply_markup: KEYBOARD
+			});
+		} catch (error) {
+			this.logger.warn(`Bot ${command} failed: ${(error as Error).message}`);
+			await this.bot
+				.send(String(message.chat.id), `Ошибка: ${(error as Error).message}`)
+				.catch(() => undefined);
+		}
+	}
+
+	private async answer(command: Command) {
+		switch (command) {
+			case 'help':
+				return [
+					'Я присылаю каждое действие бота: вход, перенос стопа, тейки, закрытие.',
+					'Кнопки снизу: открытые сделки, статистика, последние сделки, статус.',
+					'/pause и /resume ставят открытие новых сделок на паузу и снимают её.'
+				].join('\n');
+			case 'open':
+				return this.open();
+			case 'stats':
+				return this.stats();
+			case 'last':
+				return this.last();
+			case 'status':
+				return this.status();
+			case 'pause':
+				await this.settings.setPaused(true);
+				return '⏸ Пауза: новые сделки не открываются, открытые ведутся дальше';
+			case 'resume':
+				await this.settings.setPaused(false);
+				return '▶️ Торговля снова включена';
+		}
+	}
+
+	private async open() {
+		const positions = await this.prisma.position.findMany({
+			where: { status: { in: [...ACTIVE] } },
+			include: { signal: true },
+			orderBy: { id: 'asc' }
+		});
+		const prices = new Map<string, number | null>();
+		for (const symbol of new Set(positions.map(item => item.symbol))) {
+			prices.set(
+				symbol,
+				await this.exchange.lastPrice(symbol).catch(() => null)
+			);
+		}
+		return formatOpen(
+			positions.map(item => {
+				const entry = item.entryPrice ?? item.signal.entry;
+				return {
+					id: item.id,
+					symbol: item.symbol,
+					side: item.side,
+					status: item.status,
+					leverage: item.leverage,
+					entry: entry === null ? null : Number(entry),
+					stop: Number(item.stopPrice),
+					qty: Number(item.qty),
+					remainingQty: Number(item.remainingQty),
+					riskUsd: Number(item.riskUsd),
+					price: prices.get(item.symbol) ?? null,
+					openedAt: item.openedAt
+				};
+			})
+		);
+	}
+
+	private async stats() {
+		const week = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+		const [today, last7, all, channels] = await Promise.all([
+			periodStats(this.prisma, startOfDay()),
+			periodStats(this.prisma, week),
+			periodStats(this.prisma, null),
+			channelStats(this.prisma)
+		]);
+		return [
+			formatSummary('📅 Сегодня', today),
+			formatSummary('🗓 7 дней', last7),
+			formatSummary('📊 Всё время', all),
+			formatChannels(channels)
+		]
+			.filter(Boolean)
+			.join('\n\n');
+	}
+
+	private async last() {
+		const rows = await this.prisma.position.findMany({
+			where: { status: 'CLOSED' },
+			orderBy: { closedAt: 'desc' },
+			take: 10
+		});
+		return formatLast(
+			rows.map(row => ({
+				symbol: row.symbol,
+				side: row.side,
+				pnl: Number(row.pnlUsd ?? 0),
+				r: Number(row.resultR ?? 0),
+				closedAt: row.closedAt
+			}))
+		);
+	}
+
+	private async status() {
+		const risk = this.config.risk;
+		return formatStatus({
+			dryRun: this.config.dryRun,
+			paused: await this.settings.isPaused(),
+			exchange: this.exchange.name,
+			telegram: this.telegram.connected,
+			balance: await this.exchange.availableUsdt().catch(() => null),
+			open: await this.prisma.position.count({
+				where: { status: { in: [...ACTIVE] } }
+			}),
+			maxOpen: risk.maxOpenPositions,
+			riskUsd: risk.riskPerTradeUsd,
+			riskPct: risk.riskPerTradePct,
+			lossToday: await this.trading.lossToday(),
+			lossLimit: risk.dailyLossLimitUsd,
+			maxLeverage: risk.maxLeverage
+		});
+	}
+}

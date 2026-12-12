@@ -16,6 +16,7 @@ import { ExchangeModule } from './exchange/exchange.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { SettingsService } from './signals/settings.service';
 import { SignalsService } from './signals/signals.service';
+import { BotService } from './telegram/bot.service';
 import { TelegramModule } from './telegram/telegram.module';
 import { PositionMonitor } from './trading/position.monitor';
 import { TradingService } from './trading/trading.service';
@@ -49,6 +50,7 @@ import { TradingService } from './trading/trading.service';
 		SignalsService,
 		TradingService,
 		PositionMonitor,
+		BotService,
 		{ provide: APP_GUARD, useClass: JwtGuard }
 	]
 })

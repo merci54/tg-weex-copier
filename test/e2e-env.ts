@@ -9,4 +9,6 @@ Object.assign(process.env, {
 	MAX_OPEN_POSITIONS: '5',
 	DAILY_LOSS_LIMIT_USD: '10'
 });
+process.env['TG_BOT_TOKEN'] = '';
+
 export {};

@@ -87,6 +87,13 @@ export class AppConfig {
 		};
 	}
 
+	get bot() {
+		return {
+			token: this.str('TG_BOT_TOKEN'),
+			ownerId: this.str('TG_BOT_OWNER_ID')
+		};
+	}
+
 	get risk() {
 		return {
 			riskPerTradeUsd: this.num('RISK_PER_TRADE_USD', 1),
