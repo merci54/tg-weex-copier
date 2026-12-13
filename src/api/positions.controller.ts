@@ -8,6 +8,7 @@ import {
 	Query
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { TradingLock } from '../common/serial';
 import { PrismaService } from '../prisma/prisma.service';
 import { TradingService } from '../trading/trading.service';
 import { PositionsQuery } from './dto';
@@ -18,7 +19,8 @@ import { PositionsQuery } from './dto';
 export class PositionsController {
 	constructor(
 		private readonly prisma: PrismaService,
-		private readonly trading: TradingService
+		private readonly trading: TradingService,
+		private readonly lock: TradingLock
 	) {}
 
 	@Get()
@@ -40,14 +42,14 @@ export class PositionsController {
 	@Post(':id/close')
 	@HttpCode(200)
 	async close(@Param('id', ParseIntPipe) id: number) {
-		await this.trading.close(id, 'closed from API');
+		await this.lock.run(() => this.trading.close(id, 'closed from API'));
 		return { ok: true };
 	}
 
 	@Post(':id/breakeven')
 	@HttpCode(200)
 	async breakeven(@Param('id', ParseIntPipe) id: number) {
-		await this.trading.moveStopToBreakeven(id);
+		await this.lock.run(() => this.trading.moveStopToBreakeven(id));
 		return { ok: true };
 	}
 }

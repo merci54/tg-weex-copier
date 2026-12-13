@@ -273,7 +273,7 @@ describe('App (e2e)', () => {
 					include: { position: true }
 				})
 			).position?.status;
-		expect(await status(10n)).toBe('CANCELLED');
+		expect(await status(10n)).toBe('CLOSED');
 		expect(await status(11n)).toBe('PENDING');
 		const signal = await prisma.signal.findFirstOrThrow({
 			where: { channelId: channel.id, messageId: 11n }

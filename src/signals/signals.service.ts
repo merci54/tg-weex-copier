@@ -9,12 +9,33 @@ import {
 	type UpdateParsedEvent
 } from '../common/events';
 import { combine } from '../ai/ai.result';
+import { Serial, TradingLock } from '../common/serial';
 import { ClaudeReader } from '../ai/claude.reader';
 import { AppConfig } from '../config/app.config';
 import { parseMessage } from '../parser/signal.parser';
-import type { ParseResult } from '../parser/signal.types';
+import type { ParseResult, ParsedSignal } from '../parser/signal.types';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotifierService } from '../telegram/notifier.service';
+
+export function editedFields(
+	saved: {
+		symbol: string;
+		side: string;
+		entry: { toString(): string } | null;
+		targets: unknown;
+	},
+	edit: ParsedSignal
+) {
+	const changed: string[] = [];
+	if (saved.symbol !== edit.symbol) changed.push(`symbol ${edit.symbol}`);
+	if (saved.side !== edit.side) changed.push(`side ${edit.side}`);
+	const entry = saved.entry === null ? null : Number(saved.entry.toString());
+	if (entry !== edit.entry) changed.push(`entry ${edit.entry ?? 'market'}`);
+	if (JSON.stringify(saved.targets) !== JSON.stringify(edit.targets)) {
+		changed.push(`targets ${edit.targets.join(', ')}`);
+	}
+	return changed;
+}
 
 @Injectable()
 export class SignalsService {
@@ -22,10 +43,13 @@ export class SignalsService {
 
 	private readonly reader: ClaudeReader;
 
+	private readonly queue = new Serial();
+
 	constructor(
 		private readonly prisma: PrismaService,
 		private readonly events: EventEmitter2,
 		private readonly notifier: NotifierService,
+		private readonly lock: TradingLock,
 		config: AppConfig
 	) {
 		this.reader = new ClaudeReader(config.ai.apiKey, config.ai.model);
@@ -37,9 +61,23 @@ export class SignalsService {
 	}
 
 	@OnEvent(MESSAGE_RECEIVED, { async: true, promisify: true })
-	async onMessage(message: MessageReceivedEvent) {
-		const result = await this.analyze(message);
+	onMessage(message: MessageReceivedEvent) {
+		return this.queue.run(async () => {
+			try {
+				const result = await this.analyze(message);
+				await this.lock.run(() => this.apply(message, result));
+			} catch (error) {
+				const text = (error as Error).message;
+				this.logger.error(`Message ${message.messageId}: ${text}`);
+				await this.notifier.alert(
+					'message',
+					`❌ Could not handle message ${message.messageId}: ${text}`
+				);
+			}
+		});
+	}
 
+	private async apply(message: MessageReceivedEvent, result: ParseResult) {
 		if (result.kind === 'update' && !message.edited) {
 			const event: UpdateParsedEvent = {
 				channelId: message.channelId,
@@ -66,6 +104,12 @@ export class SignalsService {
 			}
 		});
 		if (exists) {
+			const changed = editedFields(exists, result);
+			if (changed.length) {
+				await this.notifier.send(
+					`⚠️ Signal #${exists.id} ${exists.symbol} was edited (${changed.join(', ')}), the bot keeps the first version, check it by hand`
+				);
+			}
 			if (Number(exists.stop) === result.stop) return;
 			this.logger.log(
 				`Signal #${exists.id} edited: stop ${exists.stop} → ${result.stop}`
@@ -129,8 +173,13 @@ export class SignalsService {
 				await this.repliedText(message.channelId, message.replyToId)
 			);
 		} catch (error) {
+			const text = (error as Error).message;
 			this.logger.warn(
-				`AI failed on message ${message.messageId}, using parser: ${(error as Error).message}`
+				`AI failed on message ${message.messageId}, using parser: ${text}`
+			);
+			await this.notifier.alert(
+				'ai',
+				`⚠️ AI check failed, using the parser alone: ${text}`
 			);
 		}
 		const { result, source, conflict } = combine(parsed, ai);

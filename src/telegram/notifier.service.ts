@@ -1,4 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
+import { ALERT, type AlertEvent } from '../common/events';
 import { AppConfig } from '../config/app.config';
 import { esc } from '../trading/messages';
 import { BotApi } from './bot.api';
@@ -30,8 +32,30 @@ export class NotifierService {
 		private readonly bot: BotApi
 	) {}
 
+	private readonly alerted = new Map<string, number>();
+
 	send(text: string) {
 		return this.sendHtml(esc(text));
+	}
+
+	@OnEvent(ALERT, { async: true, promisify: true })
+	onAlert(event: AlertEvent) {
+		return this.alert(event.key, event.text).catch(() => undefined);
+	}
+
+	async alert(key: string, text: string, everyMs = 30 * 60_000) {
+		const id = `${key}|${text}`;
+		const last = this.alerted.get(id) ?? 0;
+		if (Date.now() - last < everyMs) {
+			this.logger.warn(text);
+			return;
+		}
+		this.alerted.set(id, Date.now());
+		if (this.alerted.size > 500) {
+			const oldest = this.alerted.keys().next().value;
+			if (oldest) this.alerted.delete(oldest);
+		}
+		await this.send(text);
 	}
 
 	async sendHtml(html: string) {

@@ -7,6 +7,7 @@ import {
 	OnModuleDestroy
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
+import { TradingLock } from '../common/serial';
 import { AppConfig } from '../config/app.config';
 import { EXCHANGE, type ExchangeClient } from '../exchange/exchange.types';
 import { Prisma } from '../generated/prisma/client';
@@ -39,7 +40,8 @@ export class PositionMonitor
 		private readonly config: AppConfig,
 		private readonly prisma: PrismaService,
 		@Inject(EXCHANGE) private readonly exchange: ExchangeClient,
-		private readonly notifier: NotifierService
+		private readonly notifier: NotifierService,
+		private readonly lock: TradingLock
 	) {}
 
 	onApplicationBootstrap() {
@@ -57,35 +59,60 @@ export class PositionMonitor
 		if (this.running) return;
 		this.running = true;
 		try {
-			const positions = await this.prisma.position.findMany({
-				where: { status: { in: ACTIVE_STATUSES } },
-				include: { signal: { include: { channel: true } } }
-			});
-			for (const position of positions) {
-				try {
-					if (position.status === 'PENDING') {
-						await this.checkPending(position);
-					} else {
-						await this.checkOpen(position);
-					}
-				} catch (error) {
-					this.logger.warn(
-						`${position.symbol} #${position.id}: ${(error as Error).message}`
-					);
-				}
-			}
+			await this.lock.run(() => this.check());
+		} catch (error) {
+			const text = (error as Error).message;
+			this.logger.error(`tick: ${text}`);
+			await this.notifier
+				.alert('monitor', `❌ Position check failed: ${text}`)
+				.catch(() => undefined);
 		} finally {
 			this.running = false;
 		}
 	}
 
+	private async check() {
+		const positions = await this.prisma.position.findMany({
+			where: { status: { in: ACTIVE_STATUSES } },
+			include: { signal: { include: { channel: true } } }
+		});
+		for (const position of positions) {
+			try {
+				if (position.status === 'PENDING') {
+					await this.checkPending(position);
+				} else {
+					await this.checkOpen(position);
+				}
+			} catch (error) {
+				await this.notifier.alert(
+					`position ${position.id}`,
+					`⚠️ ${position.symbol} #${position.id}: ${(error as Error).message}`
+				);
+			}
+		}
+	}
+
 	private async checkPending(position: ActivePosition) {
-		if (!position.entryOrderId) return;
+		if (!position.entryOrderId) {
+			const ageMin = (Date.now() - position.createdAt.getTime()) / 60000;
+			if (ageMin < 2) return;
+			await this.prisma.position.update({
+				where: { id: position.id },
+				data: { status: 'FAILED', closedAt: new Date() }
+			});
+			await this.notifier.send(
+				`🚨 ${position.symbol} #${position.id}: entry order was never saved, marked failed. Check WEEX for an open position`
+			);
+			return;
+		}
 		const state = await this.exchange.order(
 			position.symbol,
 			position.entryOrderId
 		);
-		if (state.status === 'FILLED') {
+		if (
+			state.status === 'FILLED' ||
+			(state.status === 'CANCELED' && state.executedQty > 0)
+		) {
 			return this.onFilled(position, state.avgPrice, state.executedQty);
 		}
 		if (['CANCELED', 'REJECTED', 'EXPIRED'].includes(state.status)) {
@@ -125,7 +152,12 @@ export class PositionMonitor
 	) {
 		const info = await this.exchange.symbolInfo(position.symbol);
 		if (!info) throw new Error('symbol info is missing');
-		const live = await this.exchange.position(position.symbol, position.side);
+		let live = await this.exchange.position(position.symbol, position.side);
+		if (!live) {
+			await new Promise(resolve => setTimeout(resolve, 2000));
+			live = await this.exchange.position(position.symbol, position.side);
+		}
+		if (!live) return this.closedBeforeWatch(position, avgPrice, executedQty);
 		const entryPrice =
 			avgPrice ||
 			live?.entryPrice ||
@@ -143,7 +175,13 @@ export class PositionMonitor
 				position.stopPrice.toString(),
 				info.pricePrecision
 			).toString();
-			await this.exchange.moveStop(slOrderId, trigger).catch(() => undefined);
+			await this.exchange
+				.moveStop(slOrderId, trigger)
+				.catch(error =>
+					this.notifier.send(
+						`⚠️ ${position.symbol}: could not set the stop to ${trigger} (${(error as Error).message}), it stays where it was`
+					)
+				);
 		}
 		if (!slOrderId) {
 			try {
@@ -166,7 +204,25 @@ export class PositionMonitor
 					qty.toString(),
 					clientId(position.id, 'c')
 				);
-				throw error;
+				const exit = await this.exchange.lastPrice(position.symbol);
+				const total = pnl(position.side, entryPrice, exit, qty);
+				await this.prisma.position.update({
+					where: { id: position.id },
+					data: {
+						status: 'CLOSED',
+						entryPrice,
+						qty: qty.toString(),
+						remainingQty: 0,
+						pnlUsd: total.toDecimalPlaces(8).toString(),
+						resultR: total
+							.div(position.riskUsd.toString())
+							.toDecimalPlaces(4)
+							.toString(),
+						openedAt: new Date(),
+						closedAt: new Date()
+					}
+				});
+				return;
 			}
 		}
 
@@ -234,6 +290,36 @@ export class PositionMonitor
 		);
 	}
 
+	private async closedBeforeWatch(
+		position: ActivePosition,
+		avgPrice: number,
+		executedQty: number
+	) {
+		const entry = avgPrice || Number(position.entryPrice ?? 0);
+		const qty = new Decimal(executedQty || position.qty.toString());
+		const exit = Number(position.stopPrice);
+		const total = entry ? pnl(position.side, entry, exit, qty) : new Decimal(0);
+		await this.prisma.position.update({
+			where: { id: position.id },
+			data: {
+				status: 'CLOSED',
+				entryPrice: entry || null,
+				qty: qty.toString(),
+				remainingQty: 0,
+				pnlUsd: total.toDecimalPlaces(8).toString(),
+				resultR: total
+					.div(position.riskUsd.toString())
+					.toDecimalPlaces(4)
+					.toString(),
+				openedAt: new Date(),
+				closedAt: new Date()
+			}
+		});
+		await this.notifier.send(
+			`⚠️ ${position.symbol}: entry filled but the position is already gone, most likely the stop hit right away. Recorded as a loss at the stop, check WEEX`
+		);
+	}
+
 	private async checkOpen(position: ActivePosition) {
 		if (!position.entryPrice) return;
 		const live = await this.exchange.position(position.symbol, position.side);
@@ -247,7 +333,11 @@ export class PositionMonitor
 			const resultR = total.div(position.riskUsd.toString());
 			await this.exchange
 				.cancelProtectOrders(position.symbol, position.side)
-				.catch(() => undefined);
+				.catch(error =>
+					this.notifier.send(
+						`⚠️ ${position.symbol}: position closed but some stop/take orders were not cancelled (${(error as Error).message}), remove them on WEEX`
+					)
+				);
 			await this.prisma.position.update({
 				where: { id: position.id },
 				data: {
@@ -294,7 +384,7 @@ export class PositionMonitor
 				const be = breakevenPrice(
 					position.side,
 					entry,
-					this.config.risk.feeRate
+					Math.max(this.config.risk.feeRate, info?.takerFee ?? 0)
 				);
 				const beValid = position.side === 'LONG' ? be.lt(price) : be.gt(price);
 				const trigger = roundPrice(

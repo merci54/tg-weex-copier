@@ -10,12 +10,15 @@ import {
 	type UpdateParsedEvent
 } from '../common/events';
 import { EXCHANGE, type ExchangeClient } from '../exchange/exchange.types';
+import { Prisma } from '../generated/prisma/client';
+import type { Side } from '../parser/signal.types';
 import { validateSignal } from '../parser/signal.validator';
 import { PrismaService } from '../prisma/prisma.service';
 import {
 	breakevenPrice,
 	formatQty,
 	chooseLeverage,
+	pnl,
 	riskAmount,
 	roundDown,
 	takesLeft,
@@ -218,6 +221,14 @@ export class TradingService {
 				where: { id: position.id },
 				data: { status: 'FAILED' }
 			});
+			const live = await this.exchange
+				.position(symbol, signal.side)
+				.catch(() => null);
+			if (live && live.size > 0) {
+				await this.notifier.send(
+					`🚨 ${symbol}: the entry call failed but WEEX shows an open ${signal.side} of ${live.size}. The bot does not manage it, set a stop by hand`
+				);
+			}
 			throw error;
 		}
 
@@ -242,7 +253,22 @@ export class TradingService {
 	}
 
 	@OnEvent(UPDATE_PARSED, { async: true, promisify: true })
-	async onUpdate({ channelId, topic, signalId, update }: UpdateParsedEvent) {
+	async onUpdate(event: UpdateParsedEvent) {
+		try {
+			await this.applyUpdate(event);
+		} catch (error) {
+			const text = (error as Error).message;
+			this.logger.error(`Update ${event.update.action}: ${text}`);
+			await this.notifier.send(`❌ ${event.update.action} failed: ${text}`);
+		}
+	}
+
+	private async applyUpdate({
+		channelId,
+		topic,
+		signalId,
+		update
+	}: UpdateParsedEvent) {
 		let positions;
 		if (signalId !== null) {
 			positions = await this.prisma.position.findMany({
@@ -293,7 +319,7 @@ export class TradingService {
 				}
 				if (update.action === 'CANCEL_ENTRY') {
 					if (position.status === 'PENDING') {
-						await this.close(position.id, 'author cancelled the limit');
+						await this.close(position.id, 'author cancelled the limit', true);
 					}
 				} else if (update.action === 'CLOSE') {
 					await this.close(position.id, 'channel said close');
@@ -358,10 +384,11 @@ export class TradingService {
 			where: { id: positionId }
 		});
 		if (!position.entryPrice) throw new Error('entry price is not known yet');
+		const info = await this.exchange.symbolInfo(position.symbol);
 		const price = breakevenPrice(
 			position.side,
 			position.entryPrice.toString(),
-			this.config.risk.feeRate
+			Math.max(this.config.risk.feeRate, info?.takerFee ?? 0)
 		);
 		await this.moveStop(positionId, price.toNumber());
 	}
@@ -412,14 +439,17 @@ export class TradingService {
 				? new Decimal(target.qty)
 				: remaining.mul(0.4);
 		let qty = roundDown(wanted, stepFromPrecision(info.quantityPrecision));
-		if (qty.lt(info.minQty)) return;
+		if (qty.lt(info.minQty)) {
+			await this.notifier.send(
+				`ℹ️ ${position.symbol}: author fixed a part, but ${qty.toString()} is below the minimum ${info.minQty}, nothing closed`
+			);
+			return;
+		}
 		if (qty.gte(remaining)) qty = remaining;
 
 		if (target && !target.done && !target.canceled) {
 			if (target.exchangeOrderId) {
-				await this.exchange
-					.cancelAlgo(target.exchangeOrderId)
-					.catch(() => undefined);
+				await this.exchange.cancelAlgo(target.exchangeOrderId);
 			}
 			await this.prisma.order.update({
 				where: { id: target.id },
@@ -448,13 +478,74 @@ export class TradingService {
 		);
 	}
 
-	async close(positionId: number, reason: string) {
+	private async closeFilledEntry(
+		position: {
+			id: number;
+			symbol: string;
+			side: Side;
+			riskUsd: Prisma.Decimal;
+		},
+		state: { executedQty: number; avgPrice: number },
+		reason: string
+	) {
+		const qty = String(state.executedQty);
+		await this.exchange.closePosition(
+			position.symbol,
+			position.side,
+			qty,
+			clientId(position.id, 'c')
+		);
+		await this.exchange
+			.cancelProtectOrders(position.symbol, position.side)
+			.catch(error =>
+				this.notifier.send(
+					`⚠️ ${position.symbol}: some stop/take orders were not cancelled (${(error as Error).message}), remove them on WEEX`
+				)
+			);
+		const exit = await this.exchange.lastPrice(position.symbol);
+		const entry = state.avgPrice || exit;
+		const total = pnl(position.side, entry, exit, qty);
+		await this.prisma.position.update({
+			where: { id: position.id },
+			data: {
+				status: 'CLOSED',
+				entryPrice: entry,
+				qty,
+				remainingQty: 0,
+				pnlUsd: total.toDecimalPlaces(8).toString(),
+				resultR: total
+					.div(position.riskUsd.toString())
+					.toDecimalPlaces(4)
+					.toString(),
+				openedAt: new Date(),
+				closedAt: new Date()
+			}
+		});
+		await this.notifier.send(
+			`🔴 ${position.symbol}: entry had already filled, closed by market, ${reason}`
+		);
+	}
+
+	async close(positionId: number, reason: string, keepFilled = false) {
 		const position = await this.prisma.position.findUniqueOrThrow({
 			where: { id: positionId }
 		});
 		if (position.status === 'PENDING') {
 			if (position.entryOrderId) {
 				await this.exchange.cancelOrder(position.symbol, position.entryOrderId);
+				const state = await this.exchange.order(
+					position.symbol,
+					position.entryOrderId
+				);
+				if (state.executedQty > 0 && keepFilled) {
+					await this.notifier.send(
+						`⚠️ ${position.symbol}: entry was already filled for ${state.executedQty}, keeping that part with its stop`
+					);
+					return;
+				}
+				if (state.executedQty > 0) {
+					return this.closeFilledEntry(position, state, reason);
+				}
 			}
 			await this.prisma.position.update({
 				where: { id: positionId },

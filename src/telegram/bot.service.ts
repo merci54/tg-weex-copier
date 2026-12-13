@@ -100,13 +100,20 @@ export class BotService
 	}
 
 	private async poll() {
-		try {
-			const me = await this.bot.call<{ username: string }>('getMe', {});
-			await this.bot.call('setMyCommands', { commands: COMMANDS });
-			this.logger.log(`Bot @${me.username} is on`);
-		} catch (error) {
-			this.logger.error(`Bot is off: ${(error as Error).message}`);
-			return;
+		for (let attempt = 1; !this.abort.signal.aborted; attempt++) {
+			try {
+				const me = await this.bot.call<{ username: string }>('getMe', {});
+				await this.bot.call('setMyCommands', { commands: COMMANDS });
+				this.logger.log(`Bot @${me.username} is on`);
+				break;
+			} catch (error) {
+				this.logger.error(
+					`Bot is off (try ${attempt}): ${(error as Error).message}`
+				);
+				await new Promise(resolve =>
+					setTimeout(resolve, Math.min(60_000, attempt * 5000))
+				);
+			}
 		}
 		while (!this.abort.signal.aborted) {
 			try {

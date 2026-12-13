@@ -29,3 +29,10 @@ export interface UpdateParsedEvent {
 	signalId: number | null;
 	update: ParsedUpdate;
 }
+
+export const ALERT = 'alert';
+
+export interface AlertEvent {
+	key: string;
+	text: string;
+}

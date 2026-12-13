@@ -219,10 +219,18 @@ describe('takesLeft', () => {
 		]);
 	});
 
-	it('skips a cancelled take', () => {
+	it('counts a manual close in place of a cancelled take', () => {
 		const list = takesLeft(
 			[{ ...orders[0]!, canceled: true }, orders[1]!, orders[2]!],
 			40
+		);
+		expect(list.map(item => item.done)).toEqual([false, false, false]);
+	});
+
+	it('marks the next take done after it fills too', () => {
+		const list = takesLeft(
+			[{ ...orders[0]!, canceled: true }, orders[1]!, orders[2]!],
+			70
 		);
 		expect(list.map(item => item.done)).toEqual([false, true, false]);
 	});

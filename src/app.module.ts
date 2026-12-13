@@ -10,6 +10,7 @@ import { JwtGuard } from './api/jwt.guard';
 import { PositionsController } from './api/positions.controller';
 import { SignalsController } from './api/signals.controller';
 import { StatsController } from './api/stats.controller';
+import { TradingLock } from './common/serial';
 import { AppConfig } from './config/app.config';
 import { AppConfigModule } from './config/config.module';
 import { ExchangeModule } from './exchange/exchange.module';
@@ -46,6 +47,7 @@ import { TradingService } from './trading/trading.service';
 		ControlController
 	],
 	providers: [
+		TradingLock,
 		SettingsService,
 		SignalsService,
 		TradingService,

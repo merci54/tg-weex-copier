@@ -192,7 +192,7 @@ export function takesLeft(orders: TakeOrder[], filled: Num) {
 	return orders.map((order, index) => {
 		const qty = new Decimal(order.qty);
 		const done = !order.canceled && covered.gte(qty.mul(0.99));
-		if (!order.canceled) covered = Decimal.max(covered.minus(qty), 0);
+		covered = Decimal.max(covered.minus(qty), 0);
 		return { ...order, index, done };
 	});
 }

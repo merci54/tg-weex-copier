@@ -8,7 +8,12 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Api, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { AppConfig } from '../config/app.config';
-import { MESSAGE_RECEIVED, MessageReceivedEvent } from '../common/events';
+import {
+	ALERT,
+	MESSAGE_RECEIVED,
+	type AlertEvent,
+	type MessageReceivedEvent
+} from '../common/events';
 import { PrismaService } from '../prisma/prisma.service';
 import { needsDialogs, parseChannel, replyToOf, topicOf } from './channel';
 
@@ -23,6 +28,13 @@ export class TelegramService
 		string,
 		{ id: number; topics: Set<number> | null }
 	>();
+	private targets: {
+		peer: string | number;
+		topic: number | null;
+		channelId: number;
+	}[] = [];
+	private catchUpTimer: NodeJS.Timeout | null = null;
+	readonly problems: string[] = [];
 
 	constructor(
 		private readonly config: AppConfig,
@@ -37,12 +49,14 @@ export class TelegramService
 	async onApplicationBootstrap() {
 		const { apiId, apiHash, session, channels } = this.config.telegram;
 		if (!apiId || !apiHash || !session) {
+			this.problems.push('Telegram is off, TG_SESSION is not set');
 			this.logger.warn(
 				'Telegram is off: set TG_API_ID, TG_API_HASH and TG_SESSION (npm run tg:login)'
 			);
 			return;
 		}
 		if (!channels.length) {
+			this.problems.push('TG_CHANNELS is empty, nothing to read');
 			this.logger.warn('TG_CHANNELS is empty, nothing to read');
 		}
 		const client = new TelegramClient(
@@ -56,6 +70,7 @@ export class TelegramService
 		);
 		await client.connect();
 		if (!(await client.checkAuthorization())) {
+			this.problems.push('TG_SESSION is not valid, run npm run tg:login again');
 			this.logger.error('TG_SESSION is not valid, run npm run tg:login again');
 			await client.disconnect();
 			return;
@@ -90,12 +105,17 @@ export class TelegramService
 						: new Set([...(known?.topics ?? []), target.topic]);
 				this.channels.set(key, { id: channel.id, topics });
 				watched.add(target.peer);
+				this.targets.push({
+					peer: target.peer,
+					topic: target.topic,
+					channelId: channel.id
+				});
 				const where = target.topic === null ? '' : `, topic ${target.topic}`;
 				this.logger.log(`Listening ${title}${where} (${name})`);
 			} catch (error) {
-				this.logger.error(
-					`Cannot open channel ${name}: ${(error as Error).message}`
-				);
+				const text = `Cannot open channel ${name}: ${(error as Error).message}`;
+				this.problems.push(text);
+				this.logger.error(text);
 			}
 		}
 
@@ -109,16 +129,28 @@ export class TelegramService
 				) {
 					return;
 				}
-				await this.handle(
-					update.message,
-					update.className === 'UpdateEditChannelMessage'
-				);
+				try {
+					await this.handle(
+						update.message,
+						update.className === 'UpdateEditChannelMessage'
+					);
+				} catch (error) {
+					const text = (error as Error).message;
+					this.logger.error(`message failed: ${text}`);
+					this.alert(
+						'telegram',
+						`❌ Could not save a channel message: ${text}`
+					);
+				}
 			},
 			{ events: ['newChannelMessage', 'editChannelMessage'] }
 		);
-		client.updates.catch(error =>
-			this.logger.error(`update failed: ${error.message}`)
-		);
+		client.updates.catch(error => {
+			this.logger.error(`update failed: ${error.message}`);
+			this.alert('telegram', `❌ Telegram updates failed: ${error.message}`);
+		});
+		await this.catchUp();
+		this.catchUpTimer = setInterval(() => void this.catchUp(), 5 * 60_000);
 	}
 
 	private async handle(message: Api.TypeMessage, edited: boolean) {
@@ -140,18 +172,24 @@ export class TelegramService
 		const reply = replyToOf(message.replyTo);
 		const replyToId = reply ? BigInt(reply) : null;
 
-		await this.prisma.rawMessage.create({
-			data: {
-				channelId,
-				messageId,
-				replyToId,
-				topic,
-				version: (last?.version ?? 0) + 1,
-				text: message.message,
-				postedAt: new Date(message.date * 1000),
-				editedAt: message.editDate ? new Date(message.editDate * 1000) : null
-			}
-		});
+		const saved = await this.prisma.rawMessage
+			.create({
+				data: {
+					channelId,
+					messageId,
+					replyToId,
+					topic,
+					version: (last?.version ?? 0) + 1,
+					text: message.message,
+					postedAt: new Date(message.date * 1000),
+					editedAt: message.editDate ? new Date(message.editDate * 1000) : null
+				}
+			})
+			.catch(error => {
+				if ((error as { code?: string }).code === 'P2002') return null;
+				throw error;
+			});
+		if (!saved) return;
 
 		const event: MessageReceivedEvent = {
 			channelId,
@@ -170,7 +208,48 @@ export class TelegramService
 		await this.client.sendMessage('me', { message: text, parseMode: 'html' });
 	}
 
+	private alert(key: string, text: string) {
+		const event: AlertEvent = { key, text };
+		this.events.emit(ALERT, event);
+	}
+
+	async catchUp() {
+		const client = this.client;
+		if (!client) return;
+		try {
+			for (const target of this.targets) {
+				const last = await this.prisma.rawMessage.findFirst({
+					where: { channelId: target.channelId },
+					orderBy: { messageId: 'desc' }
+				});
+				if (!last) continue;
+				const messages = await client.getMessages(target.peer, {
+					minId: Number(last.messageId),
+					limit: 100,
+					...(target.topic && target.topic !== 1
+						? { replyTo: target.topic }
+						: {})
+				});
+				const fresh = messages
+					.filter(message => message.id > Number(last.messageId))
+					.sort((a, b) => a.id - b.id);
+				if (fresh.length) {
+					this.logger.log(`Caught up ${fresh.length} missed messages`);
+				}
+				for (const message of fresh) await this.handle(message, false);
+			}
+		} catch (error) {
+			const text = (error as Error).message;
+			this.logger.error(`catch up failed: ${text}`);
+			this.alert(
+				'telegram',
+				`❌ Could not read the channel, the bot may be deaf: ${text}`
+			);
+		}
+	}
+
 	async onApplicationShutdown() {
+		if (this.catchUpTimer) clearInterval(this.catchUpTimer);
 		await this.client?.disconnect();
 	}
 }
