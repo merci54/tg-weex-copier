@@ -15,13 +15,15 @@ import { PrismaService } from '../prisma/prisma.service';
 import {
 	breakevenPrice,
 	formatQty,
-	pnl,
+	netPnl,
+	roundStop,
 	roundPrice,
 	splitQty,
 	stepFromPrecision,
 	takeSplit
 } from '../risk/risk';
 import { NotifierService } from '../telegram/notifier.service';
+import { scaleOf, scalePrice } from './symbols';
 import { ACTIVE_STATUSES, clientId } from './trading.constants';
 
 type ActivePosition = Prisma.PositionGetPayload<{
@@ -51,8 +53,12 @@ export class PositionMonitor
 		);
 	}
 
-	onModuleDestroy() {
+	async onModuleDestroy() {
 		if (this.timer) clearInterval(this.timer);
+		await Promise.race([
+			this.lock.run(async () => undefined),
+			new Promise(resolve => setTimeout(resolve, 30_000))
+		]);
 	}
 
 	async tick() {
@@ -73,7 +79,7 @@ export class PositionMonitor
 
 	private async check() {
 		const positions = await this.prisma.position.findMany({
-			where: { status: { in: ACTIVE_STATUSES } },
+			where: { status: { in: ACTIVE_STATUSES }, dryRun: this.config.dryRun },
 			include: { signal: { include: { channel: true } } }
 		});
 		for (const position of positions) {
@@ -94,11 +100,21 @@ export class PositionMonitor
 
 	private async checkPending(position: ActivePosition) {
 		if (!position.entryOrderId) {
+			const saved = await this.prisma.order.findFirst({
+				where: { positionId: position.id, kind: 'ENTRY' }
+			});
+			if (saved?.exchangeOrderId) {
+				await this.prisma.position.update({
+					where: { id: position.id },
+					data: { entryOrderId: saved.exchangeOrderId }
+				});
+				return;
+			}
 			const ageMin = (Date.now() - position.createdAt.getTime()) / 60000;
 			if (ageMin < 2) return;
 			await this.prisma.position.update({
 				where: { id: position.id },
-				data: { status: 'FAILED', closedAt: new Date() }
+				data: { status: 'FAILED', remainingQty: 0, closedAt: new Date() }
 			});
 			await this.notifier.send(
 				`🚨 ${position.symbol} #${position.id}: entry order was never saved, marked failed. Check WEEX for an open position`
@@ -118,7 +134,7 @@ export class PositionMonitor
 		if (['CANCELED', 'REJECTED', 'EXPIRED'].includes(state.status)) {
 			await this.prisma.position.update({
 				where: { id: position.id },
-				data: { status: 'CANCELLED', closedAt: new Date() }
+				data: { status: 'CANCELLED', remainingQty: 0, closedAt: new Date() }
 			});
 			await this.notifier.send(
 				`🚫 ${position.symbol}: entry order ${state.status.toLowerCase()}`
@@ -128,7 +144,12 @@ export class PositionMonitor
 		const ageMin = (Date.now() - position.createdAt.getTime()) / 60000;
 		if (ageMin < this.config.risk.limitOrderTtlMin) return;
 
-		await this.exchange.cancelOrder(position.symbol, position.entryOrderId);
+		const cancelError = await this.exchange
+			.cancelOrder(position.symbol, position.entryOrderId)
+			.then(
+				() => null,
+				(error: Error) => error
+			);
 		const after = await this.exchange.order(
 			position.symbol,
 			position.entryOrderId
@@ -136,9 +157,10 @@ export class PositionMonitor
 		if (after.executedQty > 0) {
 			return this.onFilled(position, after.avgPrice, after.executedQty);
 		}
+		if (cancelError && after.status === 'NEW') throw cancelError;
 		await this.prisma.position.update({
 			where: { id: position.id },
-			data: { status: 'CANCELLED', closedAt: new Date() }
+			data: { status: 'CANCELLED', remainingQty: 0, closedAt: new Date() }
 		});
 		await this.notifier.send(
 			`⌛ ${position.symbol}: limit was not filled in ${this.config.risk.limitOrderTtlMin} min, cancelled`
@@ -165,16 +187,31 @@ export class PositionMonitor
 		const qty = new Decimal(
 			live?.size || executedQty || position.qty.toString()
 		);
+		const fee = this.fee(info.takerFee);
+		const scale = scaleOf(position.symbol, position.signal.symbol);
+		const last = await this.exchange.lastPrice(position.symbol);
+		let stop = Number(position.stopPrice);
+		const stopValid = (value: number) =>
+			position.side === 'LONG' ? value < last : value > last;
+		if (!stopValid(stop)) {
+			const original = scalePrice(Number(position.signal.stop), scale);
+			await this.notifier.send(
+				`⚠️ ${position.symbol}: stop ${stop} is already past the price ${last} after the fill, using the signal stop ${original}`
+			);
+			stop = original;
+		}
+		const stopTrigger = roundStop(
+			position.side,
+			stop,
+			info.pricePrecision
+		).toString();
 
 		let slOrderId = await this.exchange.findStopLoss(
 			position.symbol,
 			position.side
 		);
 		if (slOrderId) {
-			const trigger = roundPrice(
-				position.stopPrice.toString(),
-				info.pricePrecision
-			).toString();
+			const trigger = stopTrigger;
 			await this.exchange
 				.moveStop(slOrderId, trigger)
 				.catch(error =>
@@ -188,10 +225,7 @@ export class PositionMonitor
 				slOrderId = await this.exchange.placeStopLoss({
 					symbol: position.symbol,
 					side: position.side,
-					triggerPrice: roundPrice(
-						position.stopPrice.toString(),
-						info.pricePrecision
-					).toString(),
+					triggerPrice: stopTrigger,
 					clientOrderId: clientId(position.id, 's')
 				});
 			} catch (error) {
@@ -205,7 +239,7 @@ export class PositionMonitor
 					clientId(position.id, 'c')
 				);
 				const exit = await this.exchange.lastPrice(position.symbol);
-				const total = pnl(position.side, entryPrice, exit, qty);
+				const total = netPnl(position.side, entryPrice, exit, qty, fee);
 				await this.prisma.position.update({
 					where: { id: position.id },
 					data: {
@@ -234,11 +268,14 @@ export class PositionMonitor
 				qty: qty.toString(),
 				remainingQty: qty.toString(),
 				slOrderId,
+				stopPrice: stopTrigger,
 				openedAt: new Date()
 			}
 		});
 
-		const targets = (position.signal.targets as number[]) ?? [];
+		const targets = ((position.signal.targets as number[]) ?? []).map(target =>
+			scalePrice(target, scale)
+		);
 		const custom = position.signal.channel.takeSplit as number[] | null;
 		const parts = splitQty(
 			qty,
@@ -290,6 +327,10 @@ export class PositionMonitor
 		);
 	}
 
+	private fee(takerFee?: number) {
+		return Math.max(this.config.risk.feeRate, takerFee ?? 0);
+	}
+
 	private async closedBeforeWatch(
 		position: ActivePosition,
 		avgPrice: number,
@@ -298,7 +339,12 @@ export class PositionMonitor
 		const entry = avgPrice || Number(position.entryPrice ?? 0);
 		const qty = new Decimal(executedQty || position.qty.toString());
 		const exit = Number(position.stopPrice);
-		const total = entry ? pnl(position.side, entry, exit, qty) : new Decimal(0);
+		const fee = this.fee(
+			(await this.exchange.symbolInfo(position.symbol))?.takerFee
+		);
+		const total = entry
+			? netPnl(position.side, entry, exit, qty, fee)
+			: new Decimal(0);
 		await this.prisma.position.update({
 			where: { id: position.id },
 			data: {
@@ -327,9 +373,13 @@ export class PositionMonitor
 		const entry = position.entryPrice.toString();
 		const price = await this.exchange.lastPrice(position.symbol);
 		const realized = new Decimal(position.pnlUsd?.toString() ?? 0);
+		const info = await this.exchange.symbolInfo(position.symbol);
+		const fee = this.fee(info?.takerFee);
 
 		if (!live || live.size <= 0) {
-			const total = realized.plus(pnl(position.side, entry, price, remaining));
+			const total = realized.plus(
+				netPnl(position.side, entry, price, remaining, fee)
+			);
 			const resultR = total.div(position.riskUsd.toString());
 			await this.exchange
 				.cancelProtectOrders(position.symbol, position.side)
@@ -368,7 +418,7 @@ export class PositionMonitor
 		if (size.gte(remaining)) return;
 
 		const closed = remaining.minus(size);
-		const partPnl = pnl(position.side, entry, price, closed);
+		const partPnl = netPnl(position.side, entry, price, closed, fee);
 		const data: Prisma.PositionUpdateInput = {
 			remainingQty: size.toString(),
 			pnlUsd: realized.plus(partPnl).toDecimalPlaces(8).toString()
@@ -380,16 +430,15 @@ export class PositionMonitor
 		if (position.status === 'OPEN' && inProfit) {
 			data.status = 'TP1_HIT';
 			if (position.signal.channel.breakevenAfterTp1 && position.slOrderId) {
-				const info = await this.exchange.symbolInfo(position.symbol);
-				const be = breakevenPrice(
+				const precision = info?.pricePrecision ?? 8;
+				const be = roundStop(
 					position.side,
-					entry,
-					Math.max(this.config.risk.feeRate, info?.takerFee ?? 0)
+					breakevenPrice(position.side, entry, fee),
+					precision
 				);
 				const beValid = position.side === 'LONG' ? be.lt(price) : be.gt(price);
-				const trigger = roundPrice(
-					beValid ? be : entry,
-					info?.pricePrecision ?? 8
+				const trigger = (
+					beValid ? be : roundStop(position.side, entry, precision)
 				).toString();
 				try {
 					await this.exchange.moveStop(position.slOrderId, trigger);

@@ -183,7 +183,7 @@ export class BotService
 
 	private async open() {
 		const positions = await this.prisma.position.findMany({
-			where: { status: { in: [...ACTIVE] } },
+			where: { status: { in: [...ACTIVE] }, dryRun: this.config.dryRun },
 			include: { signal: true },
 			orderBy: { id: 'asc' }
 		});
@@ -218,10 +218,10 @@ export class BotService
 	private async stats() {
 		const week = new Date(Date.now() - 7 * 24 * 3600 * 1000);
 		const [today, last7, all, channels] = await Promise.all([
-			periodStats(this.prisma, startOfDay()),
-			periodStats(this.prisma, week),
-			periodStats(this.prisma, null),
-			channelStats(this.prisma)
+			periodStats(this.prisma, startOfDay(), this.config.dryRun),
+			periodStats(this.prisma, week, this.config.dryRun),
+			periodStats(this.prisma, null, this.config.dryRun),
+			channelStats(this.prisma, this.config.dryRun)
 		]);
 		return [
 			formatSummary('📅 Сегодня', today),
@@ -235,7 +235,7 @@ export class BotService
 
 	private async last() {
 		const rows = await this.prisma.position.findMany({
-			where: { status: 'CLOSED' },
+			where: { status: 'CLOSED', dryRun: this.config.dryRun },
 			orderBy: { closedAt: 'desc' },
 			take: 10
 		});
@@ -259,7 +259,7 @@ export class BotService
 			telegram: this.telegram.connected,
 			balance: await this.exchange.availableUsdt().catch(() => null),
 			open: await this.prisma.position.count({
-				where: { status: { in: [...ACTIVE] } }
+				where: { status: { in: [...ACTIVE] }, dryRun: this.config.dryRun }
 			}),
 			maxOpen: risk.maxOpenPositions,
 			riskUsd: risk.riskPerTradeUsd,

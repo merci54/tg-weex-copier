@@ -1,5 +1,7 @@
 import Decimal from 'decimal.js';
 import {
+	netPnl,
+	roundStop,
 	breakevenPrice,
 	formatQty,
 	chooseLeverage,
@@ -233,5 +235,33 @@ describe('takesLeft', () => {
 			70
 		);
 		expect(list.map(item => item.done)).toEqual([false, true, false]);
+	});
+});
+
+describe('netPnl', () => {
+	it('takes entry and exit fees out of a loss', () => {
+		expect(netPnl('LONG', 100, 99.5, 10, 0.0008).toNumber()).toBeCloseTo(
+			-6.596,
+			6
+		);
+	});
+
+	it('takes fees out of a short profit', () => {
+		expect(netPnl('SHORT', 100, 98, 1, 0.001).toNumber()).toBeCloseTo(
+			1.802,
+			6
+		);
+	});
+});
+
+describe('roundStop', () => {
+	it('rounds a long stop down and a short stop up', () => {
+		expect(roundStop('LONG', '1.23456', 3).toString()).toBe('1.234');
+		expect(roundStop('SHORT', '1.23411', 3).toString()).toBe('1.235');
+	});
+
+	it('writes tiny prices without an exponent', () => {
+		expect(roundStop('LONG', '0.00000012', 10).toString()).toBe('0.00000012');
+		expect(new Decimal('0.0000002502').toString()).toBe('0.0000002502');
 	});
 });

@@ -1,5 +1,7 @@
 import Decimal from 'decimal.js';
 
+Decimal.set({ toExpNeg: -30, toExpPos: 30 });
+
 export type Num = number | string | Decimal;
 
 const MAINTENANCE_MARGIN = new Decimal('0.005');
@@ -151,6 +153,28 @@ export function splitQty(qty: Num, percents: number[], step: Num, minQty: Num) {
 export function pnl(side: 'LONG' | 'SHORT', entry: Num, exit: Num, qty: Num) {
 	const diff = new Decimal(exit).minus(entry);
 	return (side === 'LONG' ? diff : diff.neg()).mul(qty);
+}
+
+export function netPnl(
+	side: 'LONG' | 'SHORT',
+	entry: Num,
+	exit: Num,
+	qty: Num,
+	feeRate: Num
+) {
+	const fees = new Decimal(entry).plus(exit).mul(qty).mul(feeRate);
+	return pnl(side, entry, exit, qty).minus(fees);
+}
+
+export function roundStop(
+	side: 'LONG' | 'SHORT',
+	value: Num,
+	precision: number
+) {
+	return new Decimal(value).toDecimalPlaces(
+		Math.max(0, precision),
+		side === 'LONG' ? Decimal.ROUND_DOWN : Decimal.ROUND_UP
+	);
 }
 
 export function breakevenPrice(

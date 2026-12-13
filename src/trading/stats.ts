@@ -35,10 +35,15 @@ export function summarize(trades: Trade[]) {
 
 export type Summary = ReturnType<typeof summarize>;
 
-export async function periodStats(prisma: PrismaService, since: Date | null) {
+export async function periodStats(
+	prisma: PrismaService,
+	since: Date | null,
+	dryRun: boolean
+) {
 	const rows = await prisma.position.findMany({
 		where: {
 			status: 'CLOSED',
+			dryRun,
 			...(since ? { closedAt: { gte: since } } : {})
 		},
 		select: { pnlUsd: true, resultR: true }
@@ -51,7 +56,7 @@ export async function periodStats(prisma: PrismaService, since: Date | null) {
 	);
 }
 
-export async function channelStats(prisma: PrismaService) {
+export async function channelStats(prisma: PrismaService, dryRun: boolean) {
 	const rows = await prisma.$queryRaw<Omit<ChannelStats, 'winRate'>[]>`
 		SELECT
 			c.id,
@@ -60,11 +65,11 @@ export async function channelStats(prisma: PrismaService) {
 			count(s.id) FILTER (WHERE s.status = 'SKIPPED')::int AS skipped,
 			count(p.id) FILTER (WHERE p.status = 'CLOSED')::int AS closed,
 			count(p.id) FILTER (WHERE p.status = 'CLOSED' AND p.pnl_usd > 0)::int AS wins,
-			coalesce(sum(p.pnl_usd), 0)::float AS pnl_usd,
+			coalesce(sum(p.pnl_usd) FILTER (WHERE p.status = 'CLOSED'), 0)::float AS pnl_usd,
 			coalesce(avg(p.result_r) FILTER (WHERE p.status = 'CLOSED'), 0)::float AS avg_r
 		FROM channels c
 		LEFT JOIN signals s ON s.channel_id = c.id
-		LEFT JOIN positions p ON p.signal_id = s.id
+		LEFT JOIN positions p ON p.signal_id = s.id AND p.dry_run = ${dryRun}
 		GROUP BY c.id
 		ORDER BY pnl_usd DESC
 	`;

@@ -75,8 +75,8 @@ model Signal {
   topic      Int?
   symbol     String
   side       Side
-  entry      Decimal?     @db.Decimal(20, 8)
-  stop       Decimal      @db.Decimal(20, 8)
+  entry      Decimal?     @db.Decimal(30, 15)
+  stop       Decimal      @db.Decimal(30, 15)
   targets    Json
   status     SignalStatus @default(NEW)
   skipReason String?      @map("skip_reason")
@@ -96,8 +96,8 @@ model Position {
   side         Side
   qty          Decimal        @db.Decimal(28, 10)
   remainingQty Decimal        @map("remaining_qty") @db.Decimal(28, 10)
-  entryPrice   Decimal?       @map("entry_price") @db.Decimal(20, 8)
-  stopPrice    Decimal        @map("stop_price") @db.Decimal(20, 8)
+  entryPrice   Decimal?       @map("entry_price") @db.Decimal(30, 15)
+  stopPrice    Decimal        @map("stop_price") @db.Decimal(30, 15)
   leverage     Int
   riskUsd      Decimal        @map("risk_usd") @db.Decimal(20, 8)
   status       PositionStatus @default(PENDING)
@@ -123,7 +123,7 @@ model Order {
   kind            OrderKind
   exchangeOrderId String?   @map("exchange_order_id")
   clientOrderId   String    @unique @map("client_order_id")
-  price           Decimal?  @db.Decimal(20, 8)
+  price           Decimal?  @db.Decimal(30, 15)
   qty             Decimal   @db.Decimal(28, 10)
   status          String
   raw             Json?
