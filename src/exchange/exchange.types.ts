@@ -51,6 +51,7 @@ export interface ExchangeClient {
 	readonly name: string;
 	symbolInfo(symbol: string): Promise<SymbolInfo | null>;
 	whyNotTradable?(symbol: string): Promise<string | null>;
+	manualInfo?(symbol: string): Promise<SymbolInfo | null>;
 	lastPrice(symbol: string): Promise<number>;
 	availableUsdt(): Promise<number>;
 	setLeverage(symbol: string, leverage: number): Promise<void>;

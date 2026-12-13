@@ -257,6 +257,12 @@ export class WeexClient implements ExchangeClient {
 		return this.symbols.get(symbol) ?? null;
 	}
 
+	async manualInfo(symbol: string) {
+		await this.loadSymbols();
+		if (this.apiSymbols.has(symbol)) return null;
+		return this.symbols.get(symbol) ?? null;
+	}
+
 	async whyNotTradable(symbol: string) {
 		await this.loadSymbols();
 		if (!this.symbols.has(symbol)) return 'not listed on WEEX';

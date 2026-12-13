@@ -98,12 +98,14 @@ export class TradingService {
 			);
 		}
 
-		const market = await this.findMarket(raw.symbol);
+		const market =
+			(await this.findMarket(raw.symbol)) ??
+			(await this.findManualMarket(raw.symbol));
 		if (!market) {
 			const why = await this.exchange.whyNotTradable?.(`${raw.symbol}USDT`);
 			return this.skip(signalId, symbol, why ?? 'not traded on WEEX');
 		}
-		const { info } = market;
+		const { info, manual } = market;
 		symbol = market.symbol;
 		const signal = scaleSignal(raw, market.scale);
 
@@ -114,14 +116,14 @@ export class TradingService {
 		const active = await this.prisma.position.findMany({
 			where: { status: { in: ACTIVE_STATUSES }, dryRun: this.config.dryRun }
 		});
-		if (active.some(position => position.symbol === symbol)) {
+		if (!manual && active.some(position => position.symbol === symbol)) {
 			return this.skip(
 				signalId,
 				symbol,
 				'position on this symbol is already open'
 			);
 		}
-		if (active.length >= risk.maxOpenPositions) {
+		if (!manual && active.length >= risk.maxOpenPositions) {
 			return this.skip(
 				signalId,
 				symbol,
@@ -175,11 +177,36 @@ export class TradingService {
 			availableUsd: available,
 			maxMarginShare: risk.maxMarginShare,
 			maxLeverage: Math.min(risk.maxLeverage, info.maxLeverage),
-			freeSlots: risk.maxOpenPositions - active.length
+			freeSlots: Math.max(1, risk.maxOpenPositions - active.length)
 		});
 		if (!leverage.ok) return this.skip(signalId, symbol, leverage.reason);
 
 		const qty = formatQty(size.qty, info.quantityPrecision);
+		if (manual) {
+			await this.prisma.signal.update({
+				where: { id: signalId },
+				data: {
+					status: 'SKIPPED',
+					skipReason: 'not tradable via API, sent to open by hand'
+				}
+			});
+			await this.notifier.sendHtml(
+				openMessage({
+					manual: true,
+					side: signal.side,
+					symbol,
+					leverage: leverage.leverage,
+					market: useMarket,
+					entry,
+					stop: signal.stop,
+					qty,
+					margin: leverage.margin.toNumber(),
+					riskUsd,
+					targets: signal.targets
+				})
+			);
+			return;
+		}
 		const position = await this.prisma.position.create({
 			data: {
 				signalId,
@@ -371,7 +398,16 @@ export class TradingService {
 	private async findMarket(coin: string) {
 		for (const market of markets(coin)) {
 			const info = await this.exchange.symbolInfo(market.symbol);
-			if (info) return { ...market, info };
+			if (info) return { ...market, info, manual: false };
+		}
+		return null;
+	}
+
+	private async findManualMarket(coin: string) {
+		if (!this.exchange.manualInfo) return null;
+		for (const market of markets(coin)) {
+			const info = await this.exchange.manualInfo(market.symbol);
+			if (info) return { ...market, info, manual: true };
 		}
 		return null;
 	}

@@ -75,12 +75,16 @@ export interface OpenInfo {
 	riskUsd: number;
 	margin: number;
 	targets: number[];
+	manual?: boolean;
 }
 
 export function openMessage(info: OpenInfo) {
 	const notional = Number(info.qty) * info.entry;
+	const title = info.manual
+		? header('✋', 'OPEN BY HAND', info.side, info.symbol)
+		: header('🟢', 'OPEN', info.side, info.symbol);
 	return [
-		`${header('🟢', 'OPEN', info.side, info.symbol)}  x${info.leverage}`,
+		`${title}  x${info.leverage}`,
 		table([
 			['Entry', info.market ? `market ~${info.entry}` : `limit ${info.entry}`],
 			['Stop', info.stop, stopDistance(info.entry, info.stop)],
@@ -92,8 +96,13 @@ export function openMessage(info: OpenInfo) {
 				target,
 				`${rr(info.entry, info.stop, target).toFixed(1)}R`
 			])
-		])
-	].join('\n');
+		]),
+		info.manual
+			? 'WEEX does not allow this coin over the API, the bot does not track it. Open it yourself with these numbers'
+			: ''
+	]
+		.filter(Boolean)
+		.join('\n');
 }
 
 export interface FillInfo {

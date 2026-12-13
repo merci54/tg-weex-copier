@@ -8,6 +8,7 @@ import { EXCHANGE } from '../src/exchange/exchange.types';
 import { PaperExchange } from '../src/exchange/paper.exchange';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { setupApp } from '../src/setup';
+import { NotifierService } from '../src/telegram/notifier.service';
 import { PositionMonitor } from '../src/trading/position.monitor';
 
 describe('App (e2e)', () => {
@@ -17,16 +18,20 @@ describe('App (e2e)', () => {
 	let price = 2000;
 	const tgId = BigInt(-Date.now());
 
+	const info = (symbol: string) => ({
+		symbol,
+		pricePrecision: 2,
+		quantityPrecision: 3,
+		minQty: 0.001,
+		maxLeverage: 100,
+		takerFee: 0.0008
+	});
+
 	const exchange = new PaperExchange(
 		{
-			symbolInfo: async symbol => ({
-				symbol,
-				pricePrecision: 2,
-				quantityPrecision: 3,
-				minQty: 0.001,
-				maxLeverage: 100,
-				takerFee: 0.0008
-			}),
+			symbolInfo: async symbol =>
+				symbol.includes('ENJ') ? null : info(symbol),
+			manualInfo: async symbol => (symbol === 'ENJUSDT' ? info(symbol) : null),
 			lastPrice: async () => price
 		},
 		100
@@ -279,5 +284,39 @@ describe('App (e2e)', () => {
 			where: { channelId: channel.id, messageId: 11n }
 		});
 		expect(signal.topic).toBe(110);
+	});
+
+	it('sends a coin WEEX blocks over the API to open by hand', async () => {
+		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
+		const events = app.get(EventEmitter2);
+		const notifier = app.get(NotifierService);
+		const sent: string[] = [];
+		const spy = jest
+			.spyOn(notifier, 'sendHtml')
+			.mockImplementation(async text => {
+				sent.push(text);
+			});
+		price = 2000;
+		await events.emitAsync(MESSAGE_RECEIVED, {
+			channelId: channel.id,
+			messageId: 20n,
+			replyToId: null,
+			topic: 110,
+			text: '#ENJ LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040',
+			postedAt: new Date(),
+			edited: false
+		});
+		spy.mockRestore();
+
+		const signal = await prisma.signal.findFirstOrThrow({
+			where: { channelId: channel.id, messageId: 20n },
+			include: { position: true }
+		});
+		expect(signal.status).toBe('SKIPPED');
+		expect(signal.position).toBeNull();
+		const message = sent.find(text => text.includes('OPEN BY HAND'));
+		expect(message).toContain('ENJUSDT');
+		expect(message).toContain('LONG');
+		expect(message).toMatch(/x\d+/);
 	});
 });

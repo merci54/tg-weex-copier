@@ -247,10 +247,7 @@ describe('netPnl', () => {
 	});
 
 	it('takes fees out of a short profit', () => {
-		expect(netPnl('SHORT', 100, 98, 1, 0.001).toNumber()).toBeCloseTo(
-			1.802,
-			6
-		);
+		expect(netPnl('SHORT', 100, 98, 1, 0.001).toNumber()).toBeCloseTo(1.802, 6);
 	});
 });
 

@@ -52,7 +52,7 @@ export interface PaperOptions {
 
 type PriceSource = Pick<
 	ExchangeClient,
-	'symbolInfo' | 'lastPrice' | 'whyNotTradable'
+	'symbolInfo' | 'lastPrice' | 'whyNotTradable' | 'manualInfo'
 >;
 
 const DEFAULT_FEE = 0.0008;
@@ -146,6 +146,10 @@ export class PaperExchange implements ExchangeClient {
 
 	symbolInfo(symbol: string) {
 		return this.prices.symbolInfo(symbol);
+	}
+
+	async manualInfo(symbol: string) {
+		return (await this.prices.manualInfo?.(symbol)) ?? null;
 	}
 
 	async whyNotTradable(symbol: string) {
