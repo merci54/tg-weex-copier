@@ -20,6 +20,30 @@ describe('quoteBigInts', () => {
 		const text = '{"time":1764505776890,"id":"1234567890123456789","n":-5}';
 		expect(quoteBigInts(text)).toBe(text);
 	});
+
+	it('does not touch digits inside strings', () => {
+		const text =
+			'{"msg":"bad id: 1234567890123456}","e":"a\\"b:12345678901234567,","id":1234567890123456}';
+		const quoted = quoteBigInts(text);
+		const data = JSON.parse(quoted);
+		expect(data.msg).toBe('bad id: 1234567890123456}');
+		expect(data.e).toBe('a"b:12345678901234567,');
+		expect(data.id).toBe('1234567890123456');
+		expect(quoted.slice(0, 50)).toBe(text.slice(0, 50));
+	});
+
+	it('quotes big ints in arrays', () => {
+		const data = JSON.parse(
+			quoteBigInts('[812345678901234567, -7023456789012345671,5]')
+		);
+		expect(data).toEqual(['812345678901234567', '-7023456789012345671', 5]);
+	});
+
+	it('keeps prices, exponents and ms timestamps as numbers', () => {
+		const text =
+			'{"price":"69350.1","p":0.12345678901234567,"e":1.5e10,"t":[1764505776890,-0.5]}';
+		expect(quoteBigInts(text)).toBe(text);
+	});
 });
 
 describe('WeexClient', () => {
@@ -52,9 +76,10 @@ describe('WeexClient', () => {
 		responses.push(
 			'[{"algoId":1,"orderType":"TAKE_PROFIT_MARKET","positionSide":"LONG"},' +
 				'{"algoId":2,"orderType":"STOP_MARKET","positionSide":"SHORT"},' +
-				'{"algoId":3,"orderType":"STOP_MARKET","positionSide":"LONG"},' +
+				'{"algoId":3,"orderType":"STOP_MARKET","positionSide":"LONG",' +
+				'"clientAlgoId":"cp7-sl-lq3k9x"},' +
 				'{"algoId":812345678901234567,"orderType":"STOP_MARKET",' +
-				'"positionSide":"LONG","clientAlgoId":"cp7-s"}]'
+				'"positionSide":"LONG","clientAlgoId":"cp7-s-lq3k9x"}]'
 		);
 		const client = new WeexClient(config);
 		expect(await client.findStopLoss('XUSDT', 'LONG')).toBe(
@@ -113,21 +138,53 @@ describe('WeexClient', () => {
 		expect(urls[0]).toContain('/capi/v3/market/trades?symbol=BTCUSDT&limit=1');
 	});
 
-	it('keeps cached symbols when the refresh fails', async () => {
-		responses.push(
-			JSON.stringify({
-				symbols: [
-					{
-						symbol: 'XUSDT',
-						pricePrecision: 2,
-						quantityPrecision: 1,
-						minOrderSize: 0.1,
-						contractVal: 0.1,
-						maxLeverage: 50
-					}
-				]
-			})
+	const symbolsBody = JSON.stringify({
+		symbols: [
+			{
+				symbol: 'XUSDT',
+				pricePrecision: 2,
+				quantityPrecision: 1,
+				minOrderSize: 0.1,
+				contractVal: 0.1,
+				maxLeverage: 50
+			},
+			{
+				symbol: 'YUSDT',
+				pricePrecision: 2,
+				quantityPrecision: 1,
+				minOrderSize: 0.1,
+				contractVal: 0.1,
+				maxLeverage: 20
+			}
+		]
+	});
+
+	const routeSymbols = () => {
+		global.fetch = jest.fn(async (url: string | URL | Request) => {
+			urls.push(String(url));
+			const body = String(url).includes('apiTradingSymbols')
+				? '["XUSDT","ZUSDT"]'
+				: symbolsBody;
+			return new Response(body, { status: 200 });
+		}) as typeof fetch;
+	};
+
+	it('only returns symbols that are tradable via API', async () => {
+		routeSymbols();
+		const client = new WeexClient(config);
+		expect((await client.symbolInfo('XUSDT'))?.maxLeverage).toBe(50);
+		expect(await client.symbolInfo('YUSDT')).toBeNull();
+		expect(await client.symbolInfo('ZUSDT')).toBeNull();
+		expect(await client.whyNotTradable('XUSDT')).toBeNull();
+		expect(await client.whyNotTradable('YUSDT')).toBe(
+			'listed on WEEX but not tradable via API'
 		);
+		expect(await client.whyNotTradable('QUSDT')).toBe('not listed on WEEX');
+		expect(urls).toHaveLength(2);
+	});
+
+	it('keeps cached symbols when the refresh fails', async () => {
+		routeSymbols();
 		const client = new WeexClient(config);
 		const now = Date.now();
 		const spy = jest.spyOn(Date, 'now').mockReturnValue(now);
@@ -135,6 +192,7 @@ describe('WeexClient', () => {
 		spy.mockReturnValue(now + 3700_000);
 		(global.fetch as jest.Mock).mockRejectedValueOnce(new Error('down'));
 		expect((await client.symbolInfo('XUSDT'))?.maxLeverage).toBe(50);
+		expect(await client.symbolInfo('YUSDT')).toBeNull();
 		spy.mockRestore();
 	});
 

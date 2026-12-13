@@ -42,8 +42,58 @@ type Query = Record<string, string | number | undefined>;
 
 const STOP_TYPES = new Set(['STOP', 'STOP_MARKET']);
 
+const NUMBER = /-?\d+(\.\d+)?([eE][+-]?\d+)?/y;
+
 export function quoteBigInts(text: string) {
-	return text.replace(/(:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
+	let out = '';
+	let inString = false;
+	let last = '';
+	let i = 0;
+	while (i < text.length) {
+		const char = text[i];
+		if (inString) {
+			out += char;
+			if (char === '\\') {
+				out += text[i + 1] ?? '';
+				i += 2;
+				continue;
+			}
+			if (char === '"') {
+				inString = false;
+				last = char;
+			}
+			i++;
+			continue;
+		}
+		if (char === '"') {
+			inString = true;
+			out += char;
+			i++;
+			continue;
+		}
+		if (char === '-' || (char >= '0' && char <= '9')) {
+			NUMBER.lastIndex = i;
+			const match = NUMBER.exec(text);
+			if (match) {
+				const token = match[0];
+				const integer = !match[1] && !match[2];
+				const digits = token.replace('-', '').length;
+				out +=
+					integer &&
+					digits >= 16 &&
+					(last === ':' || last === '[' || last === ',')
+						? `"${token}"`
+						: token;
+				last = '0';
+				i += token.length;
+				continue;
+			}
+		}
+		if (!/\s/.test(char)) last = char;
+		out += char;
+		i++;
+	}
+	return out;
 }
 
 const openSide = (side: Side) => (side === 'LONG' ? 'BUY' : 'SELL');
@@ -54,6 +104,7 @@ export class WeexClient implements ExchangeClient {
 	readonly name = 'weex';
 	private readonly logger = new Logger(WeexClient.name);
 	private symbols = new Map<string, SymbolInfo>();
+	private apiSymbols = new Set<string>();
 	private symbolsLoadedAt = 0;
 	private prices = new Map<string, { at: number; price: Promise<number> }>();
 
@@ -150,42 +201,68 @@ export class WeexClient implements ExchangeClient {
 		}
 	}
 
-	async symbolInfo(symbol: string) {
-		if (!this.symbols.size || Date.now() - this.symbolsLoadedAt > 3600_000) {
-			let data: { symbols: WeexSymbol[] };
-			try {
-				data = await this.request<{ symbols: WeexSymbol[] }>(
+	private async loadSymbols() {
+		if (this.symbols.size && Date.now() - this.symbolsLoadedAt <= 3600_000)
+			return;
+		let data: { symbols: WeexSymbol[] };
+		let apiSymbols: string[];
+		try {
+			[data, apiSymbols] = await Promise.all([
+				this.request<{ symbols: WeexSymbol[] }>(
 					'GET',
 					'/capi/v3/market/exchangeInfo',
 					{ auth: false }
+				),
+				this.request<string[]>('GET', '/capi/v3/market/apiTradingSymbols', {
+					auth: false
+				})
+			]);
+			if (!Array.isArray(apiSymbols))
+				throw new WeexError(
+					'BAD_RESPONSE',
+					'apiTradingSymbols is not a list',
+					'apiTradingSymbols'
 				);
-			} catch (error) {
-				if (!this.symbols.size) throw error;
-				this.logger.warn(
-					`exchangeInfo refresh failed, using cached symbols: ${(error as Error).message}`
-				);
-				this.symbolsLoadedAt = Date.now() - 3540_000;
-				return this.symbols.get(symbol) ?? null;
-			}
-			this.symbols = new Map(
-				data.symbols.map(item => [
-					item.symbol,
-					{
-						symbol: item.symbol,
-						pricePrecision: Number(item.pricePrecision),
-						quantityPrecision: Number(item.quantityPrecision),
-						minQty: Math.max(
-							Number(item.minOrderSize),
-							Number(item.contractVal) || 0
-						),
-						maxLeverage: Number(item.maxLeverage),
-						takerFee: Number(item.takerFeeRate ?? 0.0008)
-					}
-				])
+		} catch (error) {
+			if (!this.symbols.size) throw error;
+			this.logger.warn(
+				`exchangeInfo refresh failed, using cached symbols: ${(error as Error).message}`
 			);
-			this.symbolsLoadedAt = Date.now();
+			this.symbolsLoadedAt = Date.now() - 3540_000;
+			return;
 		}
+		this.symbols = new Map(
+			data.symbols.map(item => [
+				item.symbol,
+				{
+					symbol: item.symbol,
+					pricePrecision: Number(item.pricePrecision),
+					quantityPrecision: Number(item.quantityPrecision),
+					minQty: Math.max(
+						Number(item.minOrderSize),
+						Number(item.contractVal) || 0
+					),
+					maxLeverage: Number(item.maxLeverage),
+					takerFee: Number(item.takerFeeRate ?? 0.0008)
+				}
+			])
+		);
+		this.apiSymbols = new Set(apiSymbols.map(String));
+		this.symbolsLoadedAt = Date.now();
+	}
+
+	async symbolInfo(symbol: string) {
+		await this.loadSymbols();
+		if (!this.apiSymbols.has(symbol)) return null;
 		return this.symbols.get(symbol) ?? null;
+	}
+
+	async whyNotTradable(symbol: string) {
+		await this.loadSymbols();
+		if (!this.symbols.has(symbol)) return 'not listed on WEEX';
+		if (!this.apiSymbols.has(symbol))
+			return 'listed on WEEX but not tradable via API';
+		return null;
 	}
 
 	lastPrice(symbol: string) {
@@ -251,6 +328,11 @@ export class WeexClient implements ExchangeClient {
 		const current = Array.isArray(config)
 			? config.find(item => item.marginType)?.marginType
 			: undefined;
+		if (!current) {
+			this.logger.warn(
+				`symbolConfig for ${symbol} has no marginType, assuming ISOLATED: ${marginError.message}`
+			);
+		}
 		if (current && current !== 'ISOLATED') {
 			throw new WeexError(
 				'MARGIN_TYPE',
@@ -334,8 +416,9 @@ export class WeexClient implements ExchangeClient {
 				(item.algoId ?? item.orderId) != null
 		);
 		const stop =
-			stops.find(item => String(item.clientAlgoId ?? '').endsWith('-s')) ??
-			stops[0];
+			stops.find(item =>
+				/-s-[0-9a-z]+$/i.test(String(item.clientAlgoId ?? ''))
+			) ?? stops[0];
 		return stop ? String(stop.algoId ?? stop.orderId) : null;
 	}
 

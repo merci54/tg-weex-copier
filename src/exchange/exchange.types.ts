@@ -50,6 +50,7 @@ export interface ProtectOrder {
 export interface ExchangeClient {
 	readonly name: string;
 	symbolInfo(symbol: string): Promise<SymbolInfo | null>;
+	whyNotTradable?(symbol: string): Promise<string | null>;
 	lastPrice(symbol: string): Promise<number>;
 	availableUsdt(): Promise<number>;
 	setLeverage(symbol: string, leverage: number): Promise<void>;

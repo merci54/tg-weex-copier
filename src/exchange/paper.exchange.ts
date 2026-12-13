@@ -50,7 +50,10 @@ export interface PaperOptions {
 	stateFile?: string;
 }
 
-type PriceSource = Pick<ExchangeClient, 'symbolInfo' | 'lastPrice'>;
+type PriceSource = Pick<
+	ExchangeClient,
+	'symbolInfo' | 'lastPrice' | 'whyNotTradable'
+>;
 
 const DEFAULT_FEE = 0.0008;
 
@@ -145,6 +148,10 @@ export class PaperExchange implements ExchangeClient {
 		return this.prices.symbolInfo(symbol);
 	}
 
+	async whyNotTradable(symbol: string) {
+		return (await this.prices.whyNotTradable?.(symbol)) ?? null;
+	}
+
 	lastPrice(symbol: string) {
 		return this.prices.lastPrice(symbol);
 	}
@@ -167,6 +174,11 @@ export class PaperExchange implements ExchangeClient {
 		for (const [key, position] of this.positions) {
 			const leverage = this.leverage.get(this.symbolOf(key)) || 1;
 			margin += (position.entryPrice * position.size) / leverage;
+		}
+		for (const order of this.orders.values()) {
+			if (order.status !== 'NEW' || order.type !== 'LIMIT') continue;
+			const leverage = this.leverage.get(order.symbol) || 1;
+			margin += (order.price * order.qty) / leverage;
 		}
 		return this.balance - margin;
 	}
@@ -262,23 +274,34 @@ export class PaperExchange implements ExchangeClient {
 		return null;
 	}
 
-	async moveStop(orderId: string, triggerPrice: string) {
+	private activeAlgo(orderId: string) {
 		const algo = this.algos.get(orderId);
-		if (!algo) return;
+		if (!algo) throw new Error(`paper: unknown algo order ${orderId}`);
+		if (!algo.active)
+			throw new Error(`paper: algo order ${orderId} is not active`);
+		return algo;
+	}
+
+	async moveStop(orderId: string, triggerPrice: string) {
+		const algo = this.activeAlgo(orderId);
 		algo.trigger = Number(triggerPrice);
 		this.save();
 	}
 
 	async cancelOrder(_symbol: string, orderId: string) {
 		const order = this.orders.get(orderId);
-		if (!order || order.status !== 'NEW') return;
+		if (!order) throw new Error(`paper: unknown order ${orderId}`);
+		if (order.status !== 'NEW' && order.status !== 'PARTIALLY_FILLED') {
+			throw new Error(
+				`paper: order ${orderId} is ${order.status}, cannot cancel`
+			);
+		}
 		order.status = 'CANCELED';
 		this.save();
 	}
 
 	async cancelAlgo(orderId: string) {
-		const algo = this.algos.get(orderId);
-		if (!algo) return;
+		const algo = this.activeAlgo(orderId);
 		algo.active = false;
 		this.save();
 	}
@@ -364,8 +387,18 @@ export class PaperExchange implements ExchangeClient {
 	}
 
 	async closePosition(symbol: string, side: Side, qty: string) {
+		const position = this.positions.get(this.key(symbol, side));
+		if (!position)
+			throw new Error(`paper: no ${side} position on ${symbol} to close`);
+		const amount = Number(qty);
+		if (!(amount > 0)) throw new Error(`paper: invalid close quantity ${qty}`);
+		if (amount > position.size + 1e-9) {
+			throw new Error(
+				`paper: close ${qty} exceeds ${side} position ${position.size} on ${symbol}`
+			);
+		}
 		const price = await this.lastPrice(symbol);
-		await this.reduce(symbol, side, Number(qty), price);
+		await this.reduce(symbol, side, amount, price);
 		const id = this.id();
 		this.save();
 		return id;

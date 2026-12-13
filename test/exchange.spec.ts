@@ -177,6 +177,75 @@ describe('PaperExchange', () => {
 		expect(next).not.toBe(stop);
 	});
 
+	it('reserves margin for open limit entries', async () => {
+		const exchange = create();
+		await exchange.setLeverage('XUSDT', 4);
+		const id = await exchange.placeEntry({
+			symbol: 'XUSDT',
+			side: 'LONG',
+			qty: '2',
+			type: 'LIMIT',
+			price: '90',
+			stopPrice: '85',
+			clientOrderId: 'l'
+		});
+		expect(await exchange.availableUsdt()).toBeCloseTo(100 - 180 / 4, 8);
+		await exchange.cancelOrder('XUSDT', id);
+		expect(await exchange.availableUsdt()).toBeCloseTo(100, 8);
+	});
+
+	it('rejects cancelling an order that is not open', async () => {
+		const exchange = create();
+		const id = await exchange.placeEntry(entry('LONG', '1'));
+		await expect(exchange.cancelOrder('XUSDT', id)).rejects.toThrow(/FILLED/);
+		await expect(exchange.cancelOrder('XUSDT', 'nope')).rejects.toThrow(
+			/unknown/
+		);
+	});
+
+	it('rejects moving or cancelling unknown and inactive stops', async () => {
+		const exchange = create();
+		await exchange.placeEntry(entry('LONG', '1'));
+		const stop = (await exchange.findStopLoss('XUSDT', 'LONG'))!;
+		await exchange.moveStop(stop, '96');
+		await expect(exchange.moveStop('nope', '96')).rejects.toThrow(/unknown/);
+		await expect(exchange.cancelAlgo('nope')).rejects.toThrow(/unknown/);
+		await exchange.cancelAlgo(stop);
+		await expect(exchange.cancelAlgo(stop)).rejects.toThrow(/not active/);
+		await expect(exchange.moveStop(stop, '97')).rejects.toThrow(/not active/);
+	});
+
+	it('rejects closing more than the position or a missing one', async () => {
+		const exchange = create();
+		await expect(exchange.closePosition('XUSDT', 'LONG', '1')).rejects.toThrow(
+			/no LONG position/
+		);
+		await exchange.placeEntry(entry('LONG', '2'));
+		await expect(exchange.closePosition('XUSDT', 'LONG', '3')).rejects.toThrow(
+			/exceeds/
+		);
+		await expect(exchange.closePosition('XUSDT', 'SHORT', '1')).rejects.toThrow(
+			/no SHORT position/
+		);
+		await exchange.closePosition('XUSDT', 'LONG', '2');
+		expect(await exchange.position('XUSDT', 'LONG')).toBeNull();
+	});
+
+	it('asks the price source why a symbol is not tradable', async () => {
+		expect(await create().whyNotTradable('XUSDT')).toBeNull();
+		const exchange = new PaperExchange(
+			{
+				...prices,
+				whyNotTradable: async () => 'listed on WEEX but not tradable via API'
+			},
+			100,
+			{ stateFile: file }
+		);
+		expect(await exchange.whyNotTradable('XUSDT')).toBe(
+			'listed on WEEX but not tradable via API'
+		);
+	});
+
 	it('starts fresh when the state file is corrupt', async () => {
 		writeFileSync(file, '{oops');
 		const exchange = create(50);
