@@ -45,6 +45,7 @@ export class SignalsService {
 				channelId: message.channelId,
 				messageId: message.messageId,
 				replyToId: message.replyToId,
+				topic: message.topic,
 				signalId: await this.findRepliedSignal(
 					message.channelId,
 					message.replyToId
@@ -77,6 +78,7 @@ export class SignalsService {
 				channelId: message.channelId,
 				messageId: message.messageId,
 				replyToId: null,
+				topic: exists.topic,
 				signalId: exists.id,
 				update: {
 					kind: 'update',
@@ -97,6 +99,7 @@ export class SignalsService {
 			data: {
 				channelId: message.channelId,
 				messageId: message.messageId,
+				topic: message.topic,
 				symbol: result.symbol,
 				side: result.side,
 				entry: result.entry,

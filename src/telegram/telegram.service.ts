@@ -127,9 +127,8 @@ export class TelegramService
 		if (peer.className !== 'PeerChannel') return;
 		const channel = this.channels.get(String(peer.channelId));
 		if (!channel) return;
-		if (channel.topics && !channel.topics.has(topicOf(message.replyTo))) {
-			return;
-		}
+		const topic = channel.topics ? topicOf(message.replyTo) : null;
+		if (topic !== null && !channel.topics?.has(topic)) return;
 		const channelId = channel.id;
 
 		const messageId = BigInt(message.id);
@@ -146,6 +145,7 @@ export class TelegramService
 				channelId,
 				messageId,
 				replyToId,
+				topic,
 				version: (last?.version ?? 0) + 1,
 				text: message.message,
 				postedAt: new Date(message.date * 1000),
@@ -157,6 +157,7 @@ export class TelegramService
 			channelId,
 			messageId,
 			replyToId,
+			topic,
 			text: message.message,
 			postedAt: new Date(message.date * 1000),
 			edited: edited || Boolean(last)

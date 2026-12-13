@@ -8,6 +8,7 @@ export interface MessageReceivedEvent {
 	channelId: number;
 	messageId: bigint;
 	replyToId: bigint | null;
+	topic: number | null;
 	text: string;
 	postedAt: Date;
 	edited: boolean;
@@ -24,6 +25,7 @@ export interface UpdateParsedEvent {
 	channelId: number;
 	messageId: bigint;
 	replyToId: bigint | null;
+	topic: number | null;
 	signalId: number | null;
 	update: ParsedUpdate;
 }

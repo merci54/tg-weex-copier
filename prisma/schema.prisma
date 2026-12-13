@@ -56,6 +56,7 @@ model RawMessage {
   channelId  Int       @map("channel_id")
   messageId  BigInt    @map("message_id")
   replyToId  BigInt?   @map("reply_to_id")
+  topic      Int?
   version    Int       @default(1)
   text       String
   postedAt   DateTime  @map("posted_at") @db.Timestamptz
@@ -71,6 +72,7 @@ model Signal {
   id         Int          @id @default(autoincrement())
   channelId  Int          @map("channel_id")
   messageId  BigInt       @map("message_id")
+  topic      Int?
   symbol     String
   side       Side
   entry      Decimal?     @db.Decimal(20, 8)

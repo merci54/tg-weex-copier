@@ -109,6 +109,7 @@ describe('App (e2e)', () => {
 			channelId: channel.id,
 			messageId: 1n,
 			replyToId: null,
+			topic: null,
 			text: '#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080, 2120',
 			postedAt: new Date(),
 			edited: false
@@ -167,6 +168,7 @@ describe('App (e2e)', () => {
 			channelId: channel.id,
 			messageId: 2n,
 			replyToId: null,
+			topic: null,
 			text: '#ETH SHORT\nВход: 2000\nСтоп: 1950\nЦели: 1900',
 			postedAt: new Date(),
 			edited: false
@@ -184,6 +186,7 @@ describe('App (e2e)', () => {
 			channelId: channel.id,
 			messageId: 3n,
 			replyToId: null,
+			topic: null,
 			text: '#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080',
 			postedAt: new Date(),
 			edited: false
@@ -192,6 +195,7 @@ describe('App (e2e)', () => {
 			channelId: channel.id,
 			messageId: 4n,
 			replyToId: 3n,
+			topic: null,
 			text: 'Стоп переношу на 1980',
 			postedAt: new Date(),
 			edited: false
@@ -222,6 +226,7 @@ describe('App (e2e)', () => {
 			channelId: channel.id,
 			messageId: 5n,
 			replyToId: 3n,
+			topic: null,
 			text: 'Часть фикс и стоп в бу🆗',
 			postedAt: new Date(),
 			edited: false
@@ -241,5 +246,38 @@ describe('App (e2e)', () => {
 		expect(Number(position.remainingQty)).toBeLessThan(Number(position.qty));
 		expect(position.status).toBe('TP1_HIT');
 		expect(Number(position.stopPrice)).toBeGreaterThan(2001);
+	});
+
+	it('applies a command for all positions only inside its topic', async () => {
+		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
+		const events = app.get(EventEmitter2);
+		const send = (messageId: bigint, topic: number, text: string) =>
+			events.emitAsync(MESSAGE_RECEIVED, {
+				channelId: channel.id,
+				messageId,
+				replyToId: null,
+				topic,
+				text,
+				postedAt: new Date(),
+				edited: false
+			});
+		price = 2000;
+		await send(10n, 2, '#SOL LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040');
+		await send(11n, 110, '#BNB SHORT\nВход: по рынку\nСтоп: 2040\nЦели: 1960');
+		await send(12n, 2, 'Закрываю по всем позициям');
+
+		const status = async (messageId: bigint) =>
+			(
+				await prisma.signal.findFirstOrThrow({
+					where: { channelId: channel.id, messageId },
+					include: { position: true }
+				})
+			).position?.status;
+		expect(await status(10n)).toBe('CANCELLED');
+		expect(await status(11n)).toBe('PENDING');
+		const signal = await prisma.signal.findFirstOrThrow({
+			where: { channelId: channel.id, messageId: 11n }
+		});
+		expect(signal.topic).toBe(110);
 	});
 });

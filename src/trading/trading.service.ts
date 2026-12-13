@@ -238,7 +238,7 @@ export class TradingService {
 	}
 
 	@OnEvent(UPDATE_PARSED, { async: true, promisify: true })
-	async onUpdate({ channelId, signalId, update }: UpdateParsedEvent) {
+	async onUpdate({ channelId, topic, signalId, update }: UpdateParsedEvent) {
 		let positions;
 		if (signalId !== null) {
 			positions = await this.prisma.position.findMany({
@@ -248,14 +248,17 @@ export class TradingService {
 			positions = await this.prisma.position.findMany({
 				where: {
 					status: { in: ACTIVE_STATUSES },
-					signal: { channelId },
+					signal: { channelId, topic },
 					...(update.symbol ? { symbol: `${update.symbol}USDT` } : {})
 				},
 				orderBy: { createdAt: 'desc' }
 			});
 		} else {
 			const open = await this.prisma.position.count({
-				where: { status: { in: ACTIVE_STATUSES }, signal: { channelId } }
+				where: {
+					status: { in: ACTIVE_STATUSES },
+					signal: { channelId, topic }
+				}
 			});
 			if (open) {
 				await this.notifier.send(
