@@ -194,6 +194,44 @@ describe('parseMessage: community format', () => {
 		);
 		expect(signal.side).toBe('LONG');
 	});
+
+	it('reads a ticker that starts with digits', () => {
+		const signal = asSignal(
+			`1000XEC SHORT⬇️\n🔴Вход: рынок\n❌Стоп: 0.004865\n✅Цели: 0.004575; 0.004215${footer}`
+		);
+		expect(signal.symbol).toBe('1000XEC');
+	});
+
+	it('reads a ticker made of digits before USDT', () => {
+		const signal = asSignal(
+			`4USDT LONG⬆️\n🔴Вход: рынок\n❌Стоп: 0.00852\n✅Цели: 0.00933; 0.010185${footer}`
+		);
+		expect(signal.symbol).toBe('4');
+	});
+
+	it('joins a price split by a space after the point', () => {
+		const signal = asSignal(
+			`EEE LONG⬆️\n🔴Вход: рынок\n❌Стоп: 0.259\n✅Цели: 0.299; 0. 3335; 0.373${footer}`
+		);
+		expect(signal.targets).toEqual([0.299, 0.3335, 0.373]);
+	});
+
+	it('reads metals and indices', () => {
+		expect(
+			asSignal(
+				`XAU SHORT⬇️\n🔴Вход: рынок\n❌Стоп: 4073.8\n✅Цели: 4021; 4001; 3943${footer}`
+			)
+		).toMatchObject({
+			symbol: 'XAU',
+			stop: 4073.8,
+			targets: [4021, 4001, 3943]
+		});
+		expect(
+			asSignal(
+				`SP500 short⬇️\n🔴Вход: рынок\n❌Стоп: 7645\n✅Цели: 7291${footer}`
+			)
+		).toMatchObject({ symbol: 'SP500', side: 'SHORT', targets: [7291] });
+	});
 });
 
 describe('parseMessage: community updates', () => {

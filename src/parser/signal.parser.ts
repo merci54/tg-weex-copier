@@ -103,6 +103,7 @@ function fixMixedWords(text: string) {
 export function normalize(text: string) {
 	return fixMixedWords(text.toUpperCase())
 		.replace(/(\d),(\d)/g, '$1.$2')
+		.replace(/(?<![\d.])0\.\s+(?=\d)/g, '0.')
 		.replace(/[–—−]/g, '-')
 		.replace(/\$/g, '')
 		.replace(/ /g, ' ')
@@ -123,12 +124,16 @@ function findSymbol(text: string) {
 	const patterns = [
 		/#([A-Z0-9]{2,20}?)(?:\/?USDT)?(?![A-Z0-9])/,
 		/(?<![A-Z0-9])([A-Z0-9]{2,20}?)\s*\/\s*USDT/,
-		/(?<![A-Z0-9])([A-Z0-9]{2,20}?)USDT(?:\.P)?(?![A-Z0-9])/,
+		/(?<![A-Z0-9])([A-Z0-9]{1,20}?)USDT(?:\.P)?(?![A-Z0-9])/,
 		/\$([A-Z0-9]{2,20})(?![A-Z0-9])/
 	];
 	for (const pattern of patterns) {
 		const match = text.match(pattern);
-		if (match?.[1] && !STOP_WORDS.has(match[1]) && /[A-Z]/.test(match[1])) {
+		if (
+			match?.[1] &&
+			!STOP_WORDS.has(match[1]) &&
+			(/[A-Z]/.test(match[1]) || pattern === patterns[2])
+		) {
 			return match[1];
 		}
 	}
@@ -137,12 +142,15 @@ function findSymbol(text: string) {
 		.find(line => LONG.test(line) || SHORT.test(line));
 	if (sideLine) {
 		const tokens =
-			sideLine.match(/(?<![A-Z0-9])[A-Z][A-Z0-9]{1,19}(?![A-Z0-9])/g) ?? [];
+			sideLine.match(/(?<![A-Z0-9])(?=\d*[A-Z])[A-Z0-9]{2,20}(?![A-Z0-9])/g) ??
+			[];
 		const token = tokens.find(item => !STOP_WORDS.has(item));
 		if (token) return token;
 	}
 	for (const line of text.split('\n')) {
-		const lead = line.trim().match(/^([A-Z][A-Z0-9]{1,19})(?=$|[\s:,.!-])/);
+		const lead = line
+			.trim()
+			.match(/^((?=\d*[A-Z])[A-Z0-9]{2,20})(?=$|[\s:,.!-])/);
 		if (lead?.[1] && !STOP_WORDS.has(lead[1])) return lead[1];
 	}
 	return null;
