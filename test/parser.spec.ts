@@ -335,3 +335,68 @@ describe('partial fixes', () => {
 		});
 	});
 });
+
+describe('leverage and update fixes', () => {
+	it('keeps the entry after ТВХ', () => {
+		expect(
+			asSignal('#BTC LONG\nТВХ 62000\nСтоп 61000\nЦели 63000')
+		).toMatchObject({ entry: 62000, stop: 61000, targets: [63000] });
+	});
+
+	it('still drops leverage like x10 and 20х', () => {
+		expect(
+			asSignal(
+				'#ETH LONG x10\nВход 3000\nСтоп 2900\nЦели 3100, 3200\nПлечо 20х'
+			)
+		).toMatchObject({ entry: 3000, stop: 2900, targets: [3100, 3200] });
+	});
+
+	it.each([
+		['Закрыли первый тейк', 1],
+		['закрыл первый тейк, остальное держим', 1],
+		['Закрываю второй тейк по рынку', 2]
+	])('reads "%s" as a fix of a take', (text, take) => {
+		expect(parseMessage(text)).toMatchObject({
+			kind: 'update',
+			action: 'PARTIAL',
+			partial: true,
+			take
+		});
+	});
+
+	it.each([
+		['ETH шорт закрыл половину', 50],
+		['Закрываю половину позиции', 50],
+		['Закрыл треть', 33]
+	])('reads "%s" as a part close', (text, percent) => {
+		expect(parseMessage(text)).toMatchObject({
+			kind: 'update',
+			action: 'PARTIAL',
+			partial: true,
+			percent,
+			take: null
+		});
+	});
+
+	it('takes the stop price after the stop word, not the take number', () => {
+		expect(parseMessage('Тейк 2 взят, стоп переносим на 1.25')).toMatchObject({
+			action: 'MOVE_STOP',
+			price: 1.25,
+			partial: false
+		});
+	});
+
+	it('takes the stop price after НА', () => {
+		expect(parseMessage('Цель 1 есть, переносим стоп на 0.512')).toMatchObject({
+			action: 'MOVE_STOP',
+			price: 0.512
+		});
+	});
+
+	it('keeps breakeven after a take', () => {
+		expect(parseMessage('Тейк 1 взят, стоп в бу')).toMatchObject({
+			action: 'BREAKEVEN',
+			price: null
+		});
+	});
+});

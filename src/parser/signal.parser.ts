@@ -40,9 +40,20 @@ const PERCENT = /(\d{1,2})\s*%/u;
 const TAKE_ORDINALS: [RegExp, number][] = [
 	[/(?<![А-ЯЁ])ПЕРВ/u, 1],
 	[/(?<![А-ЯЁ])ВТОР/u, 2],
-	[/(?<![А-ЯЁ])ТРЕТ/u, 3],
+	[/(?<![А-ЯЁ])ТРЕТ(?!Ь(?![А-ЯЁ])|ЬЮ\s+ЧАСТ)/u, 3],
 	[/(?<![А-ЯЁ])ЧЕТВ[ЕЁ]РТ/u, 4]
 ];
+const FRACTION_WORD = '(?<![А-ЯЁ])(?:ПОЛОВИН|ТРЕТЬ(?![А-ЯЁ])|ТРЕТЬЮ\\s+ЧАСТ)';
+const FRACTION_FIX = new RegExp(
+	`(?:ЗАКРЫ|ФИКС)[^\\n.!?]{0,20}?${FRACTION_WORD}|${FRACTION_WORD}[А-ЯЁ]*\\s+(?:ЗАКРЫ|ФИКС)`,
+	'u'
+);
+const FRACTIONS: [RegExp, number][] = [
+	[/(?<![А-ЯЁ])ПОЛОВИН/u, 50],
+	[/(?<![А-ЯЁ])ТРЕТЬ/u, 33]
+];
+const TAKE_FIX =
+	/(?<![А-ЯЁ])(?:ЗАКРЫЛ|ЗАКРЫЛИ|ЗАКРЫВАЮ|ЗАКРЫВАЕМ)\s+(?:ПЕРВ|ВТОР|ТРЕТ|ЧЕТВ)[А-ЯЁ]*\s+(?:ТЕЙК|ЦЕЛ|TP|ТП)/u;
 const ALL_POSITIONS = /(?<![А-ЯЁ])(?:ПО\s+)?ВСЕМ\s+(?:ПОЗ|ПОЗИЦИЯМ|СДЕЛКАМ)/u;
 const TARGET_LABEL = /(?:TP|ТП|ЦЕЛЬ|TARGET)\s*№?\s*\d*/gu;
 
@@ -116,7 +127,7 @@ function numbers(line: string) {
 		.replace(/(?:^|\s)\d+\s*[).:]\s/gu, ' ')
 		.replace(/\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\s*%/g, ' ')
 		.replace(/\d+(?:\.\d+)?\s*%/g, ' ')
-		.replace(/[XХ]\s*\d+|\d+\s*[XХ](?![A-ZА-Я])/gu, ' ');
+		.replace(/(?<![A-ZА-ЯЁ])[XХ]\s*\d+|\d+\s*[XХ](?![A-ZА-ЯЁ])/gu, ' ');
 	return (cleaned.match(/\d+(?:\.\d+)?/g) ?? []).map(Number).filter(n => n > 0);
 }
 
@@ -238,12 +249,28 @@ function parseSignal(text: string, lines: string[]): ParseResult {
 	return signal;
 }
 
+function stopPrice(text: string) {
+	for (const pattern of [STOP, MOVE]) {
+		const match = pattern.exec(text);
+		if (!match) continue;
+		const value = numbers(
+			text.slice(match.index + match[0].length).replace(STOP, ' ')
+		)[0];
+		if (value !== undefined) return value;
+	}
+	return numbers(
+		text.replace(/(?:ТЕЙК|TAKE)[А-ЯЁA-Z]*\s*№?\s*\d+/gu, ' ').replace(STOP, ' ')
+	)[0];
+}
+
 function parseUpdate(text: string): ParseResult | null {
 	let action: UpdateAction | null = null;
 	let price: number | null = null;
 
 	if (ADVICE.test(text)) return null;
-	const isClose = CLOSE.test(text) && (FULL.test(text) || !PARTIAL.test(text));
+	const partClose =
+		PARTIAL.test(text) || TAKE_FIX.test(text) || FRACTION_FIX.test(text);
+	const isClose = CLOSE.test(text) && (FULL.test(text) || !partClose);
 
 	if (isClose) {
 		action = 'CLOSE';
@@ -253,19 +280,26 @@ function parseUpdate(text: string): ParseResult | null {
 	) {
 		action = 'BREAKEVEN';
 	} else if (STOP.test(text) && MOVE.test(text)) {
-		const value = numbers(text.replace(STOP, ' '))[0];
+		const value = stopPrice(text);
 		if (value !== undefined) {
 			action = 'MOVE_STOP';
 			price = value;
 		}
 	}
-	const partial = !isClose && PART_FIX.test(text);
+	const partial =
+		!isClose &&
+		(PART_FIX.test(text) || TAKE_FIX.test(text) || FRACTION_FIX.test(text));
 	if (!action && partial && text.length <= 150) action = 'PARTIAL';
 	if (!action && CANCEL_LIMIT.test(text) && text.length <= 200) {
 		action = 'CANCEL_ENTRY';
 	}
 	if (!action) return null;
-	const percent = partial ? Number(PERCENT.exec(text)?.[1] ?? 0) || null : null;
+	const fraction = FRACTION_FIX.test(text)
+		? (FRACTIONS.find(([pattern]) => pattern.test(text))?.[1] ?? null)
+		: null;
+	const percent = partial
+		? Number(PERCENT.exec(text)?.[1] ?? 0) || fraction
+		: null;
 	const take = partial
 		? (TAKE_ORDINALS.find(([pattern]) => pattern.test(text))?.[1] ?? null)
 		: null;
