@@ -40,6 +40,12 @@ interface WeexOrderResult {
 
 type Query = Record<string, string | number | undefined>;
 
+const STOP_TYPES = new Set(['STOP', 'STOP_MARKET']);
+
+export function quoteBigInts(text: string) {
+	return text.replace(/(:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
+}
+
 const openSide = (side: Side) => (side === 'LONG' ? 'BUY' : 'SELL');
 const closeSide = (side: Side) => (side === 'LONG' ? 'SELL' : 'BUY');
 
@@ -49,6 +55,7 @@ export class WeexClient implements ExchangeClient {
 	private readonly logger = new Logger(WeexClient.name);
 	private symbols = new Map<string, SymbolInfo>();
 	private symbolsLoadedAt = 0;
+	private prices = new Map<string, { at: number; price: Promise<number> }>();
 
 	constructor(private readonly config: AppConfig) {}
 
@@ -89,7 +96,7 @@ export class WeexClient implements ExchangeClient {
 		const text = await response.text();
 		let data: unknown;
 		try {
-			data = text ? JSON.parse(text) : null;
+			data = text ? JSON.parse(quoteBigInts(text)) : null;
 		} catch {
 			throw new WeexError(response.status, text.slice(0, 200), path);
 		}
@@ -127,13 +134,39 @@ export class WeexClient implements ExchangeClient {
 		return String(item.orderId);
 	}
 
+	private checkSuccess(
+		result: WeexOrderResult | WeexOrderResult[] | null,
+		path: string,
+		message: string
+	) {
+		const items = Array.isArray(result) ? result : [result];
+		const failed = items.find(item => item && item.success === false);
+		if (failed) {
+			throw new WeexError(
+				failed.errorCode || 'UNKNOWN',
+				failed.errorMessage || message,
+				path
+			);
+		}
+	}
+
 	async symbolInfo(symbol: string) {
 		if (!this.symbols.size || Date.now() - this.symbolsLoadedAt > 3600_000) {
-			const data = await this.request<{ symbols: WeexSymbol[] }>(
-				'GET',
-				'/capi/v3/market/exchangeInfo',
-				{ auth: false }
-			);
+			let data: { symbols: WeexSymbol[] };
+			try {
+				data = await this.request<{ symbols: WeexSymbol[] }>(
+					'GET',
+					'/capi/v3/market/exchangeInfo',
+					{ auth: false }
+				);
+			} catch (error) {
+				if (!this.symbols.size) throw error;
+				this.logger.warn(
+					`exchangeInfo refresh failed, using cached symbols: ${(error as Error).message}`
+				);
+				this.symbolsLoadedAt = Date.now() - 3540_000;
+				return this.symbols.get(symbol) ?? null;
+			}
 			this.symbols = new Map(
 				data.symbols.map(item => [
 					item.symbol,
@@ -155,15 +188,26 @@ export class WeexClient implements ExchangeClient {
 		return this.symbols.get(symbol) ?? null;
 	}
 
-	async lastPrice(symbol: string) {
-		const data = await this.request<{ lastPrice: string }[]>(
+	lastPrice(symbol: string) {
+		const cached = this.prices.get(symbol);
+		if (cached && Date.now() - cached.at < 1000) return cached.price;
+		const price = this.fetchLastPrice(symbol);
+		this.prices.set(symbol, { at: Date.now(), price });
+		price.catch(() => {
+			if (this.prices.get(symbol)?.price === price) this.prices.delete(symbol);
+		});
+		return price;
+	}
+
+	private async fetchLastPrice(symbol: string) {
+		const data = await this.request<{ price: string }[]>(
 			'GET',
-			'/capi/v3/market/ticker/24hr',
-			{ query: { symbol }, auth: false }
+			'/capi/v3/market/trades',
+			{ query: { symbol, limit: 1 }, auth: false }
 		);
-		const price = Number(data[0]?.lastPrice);
+		const price = Number(Array.isArray(data) ? data[0]?.price : undefined);
 		if (!price)
-			throw new WeexError('NO_PRICE', `no price for ${symbol}`, 'ticker');
+			throw new WeexError('NO_PRICE', `no price for ${symbol}`, 'trades');
 		return price;
 	}
 
@@ -177,21 +221,43 @@ export class WeexClient implements ExchangeClient {
 	}
 
 	async setLeverage(symbol: string, leverage: number) {
+		let marginError: Error | null = null;
 		try {
 			await this.request('POST', '/capi/v3/account/marginType', {
 				body: { symbol, marginType: 'ISOLATED' }
 			});
 		} catch (error) {
-			this.logger.warn(`marginType: ${(error as Error).message}`);
+			marginError = error as Error;
+			this.logger.warn(`marginType: ${marginError.message}`);
 		}
-		await this.request('POST', '/capi/v3/account/leverage', {
-			body: {
-				symbol,
-				marginType: 'ISOLATED',
-				isolatedLongLeverage: String(leverage),
-				isolatedShortLeverage: String(leverage)
+		const result = await this.request<{ marginType?: string } | null>(
+			'POST',
+			'/capi/v3/account/leverage',
+			{
+				body: {
+					symbol,
+					marginType: 'ISOLATED',
+					isolatedLongLeverage: String(leverage),
+					isolatedShortLeverage: String(leverage)
+				}
 			}
-		});
+		);
+		if (!marginError || result?.marginType === 'ISOLATED') return;
+		const config = await this.request<{ marginType?: string }[]>(
+			'GET',
+			'/capi/v3/account/symbolConfig',
+			{ query: { symbol } }
+		);
+		const current = Array.isArray(config)
+			? config.find(item => item.marginType)?.marginType
+			: undefined;
+		if (current && current !== 'ISOLATED') {
+			throw new WeexError(
+				'MARGIN_TYPE',
+				`margin type is ${current ?? 'unknown'}, not ISOLATED: ${marginError.message}`,
+				'marginType'
+			);
+		}
 	}
 
 	async placeEntry(order: EntryOrder) {
@@ -261,15 +327,15 @@ export class WeexClient implements ExchangeClient {
 
 	async findStopLoss(symbol: string, side: Side) {
 		const orders = await this.openAlgoOrders(symbol);
-		const list = Array.isArray(orders) ? orders : [];
-		const stop = list.find(item => {
-			const text = JSON.stringify(item).toUpperCase();
-			const sameSide = !item.positionSide || item.positionSide === side;
-			return (
-				sameSide &&
-				(text.includes('STOP_LOSS') || Number(item.slTriggerPrice) > 0)
-			);
-		});
+		const stops = (Array.isArray(orders) ? orders : []).filter(
+			item =>
+				STOP_TYPES.has(String(item.orderType).toUpperCase()) &&
+				(!item.positionSide || item.positionSide === side) &&
+				(item.algoId ?? item.orderId) != null
+		);
+		const stop =
+			stops.find(item => String(item.clientAlgoId ?? '').endsWith('-s')) ??
+			stops[0];
 		return stop ? String(stop.algoId ?? stop.orderId) : null;
 	}
 
@@ -279,7 +345,7 @@ export class WeexClient implements ExchangeClient {
 			'/capi/v3/modifyTpSlOrder',
 			{
 				body: {
-					orderId: Number(orderId),
+					orderId: String(orderId),
 					triggerPrice,
 					triggerPriceType: 'MARK_PRICE'
 				}
@@ -295,30 +361,42 @@ export class WeexClient implements ExchangeClient {
 	}
 
 	async cancelOrder(symbol: string, orderId: string) {
-		await this.request('DELETE', '/capi/v3/order', {
-			query: { symbol, orderId }
-		});
+		const result = await this.request<WeexOrderResult | WeexOrderResult[]>(
+			'DELETE',
+			'/capi/v3/order',
+			{ query: { symbol, orderId: String(orderId) } }
+		);
+		this.checkSuccess(result, 'cancelOrder', 'cancel failed');
 	}
 
 	async cancelAlgo(orderId: string) {
-		await this.request('DELETE', '/capi/v3/algoOrder', {
-			query: { orderId }
-		});
+		const result = await this.request<WeexOrderResult | WeexOrderResult[]>(
+			'DELETE',
+			'/capi/v3/algoOrder',
+			{ query: { orderId: String(orderId) } }
+		);
+		this.checkSuccess(result, 'cancelAlgo', 'cancel failed');
 	}
 
 	async cancelProtectOrders(symbol: string, side: Side) {
 		const orders = await this.openAlgoOrders(symbol);
+		const failures: string[] = [];
 		for (const item of Array.isArray(orders) ? orders : []) {
 			if (item.positionSide && item.positionSide !== side) continue;
 			const id = item.algoId ?? item.orderId;
-			if (!id) continue;
+			if (id == null || id === '') continue;
 			try {
-				await this.request('DELETE', '/capi/v3/algoOrder', {
-					query: { orderId: String(id) }
-				});
+				await this.cancelAlgo(String(id));
 			} catch (error) {
-				this.logger.warn(`cancel algo ${id}: ${(error as Error).message}`);
+				failures.push(`${String(id)}: ${(error as Error).message}`);
 			}
+		}
+		if (failures.length) {
+			throw new WeexError(
+				'CANCEL_FAILED',
+				failures.join('; '),
+				'cancelProtectOrders'
+			);
 		}
 	}
 

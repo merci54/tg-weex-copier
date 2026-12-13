@@ -38,13 +38,16 @@ export class BotApi {
 	}
 
 	async call<T>(method: string, body: object, signal?: AbortSignal) {
+		const timeout = AbortSignal.timeout(
+			method === 'getUpdates' ? 40000 : 15000
+		);
 		const response = await fetch(
 			`https://api.telegram.org/bot${this.config.bot.token}/${method}`,
 			{
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify(body),
-				signal
+				signal: signal ? AbortSignal.any([signal, timeout]) : timeout
 			}
 		);
 		const data = (await response.json()) as {

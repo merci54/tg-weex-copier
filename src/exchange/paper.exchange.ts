@@ -1,4 +1,12 @@
 import { Logger } from '@nestjs/common';
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	writeFileSync
+} from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { Side } from '../parser/signal.types';
 import {
 	EntryOrder,
@@ -29,20 +37,97 @@ interface PaperAlgo {
 	active: boolean;
 }
 
+interface PaperState {
+	balance: number;
+	nextId: number;
+	orders: [string, PaperOrder][];
+	algos: [string, PaperAlgo][];
+	positions: [string, ExchangePosition][];
+	leverage: [string, number][];
+}
+
+export interface PaperOptions {
+	stateFile?: string;
+}
+
 type PriceSource = Pick<ExchangeClient, 'symbolInfo' | 'lastPrice'>;
+
+const DEFAULT_FEE = 0.0008;
 
 export class PaperExchange implements ExchangeClient {
 	readonly name = 'paper';
 	private readonly logger = new Logger(PaperExchange.name);
+	private readonly stateFile: string;
 	private nextId = 1;
 	private orders = new Map<string, PaperOrder>();
 	private algos = new Map<string, PaperAlgo>();
 	private positions = new Map<string, ExchangePosition>();
+	private leverage = new Map<string, number>();
 
 	constructor(
 		private readonly prices: PriceSource,
-		private balance: number
-	) {}
+		private balance: number,
+		options: PaperOptions = {}
+	) {
+		this.stateFile = resolve(
+			options.stateFile ??
+				process.env.PAPER_STATE_FILE ??
+				'data/paper-state.json'
+		);
+		this.load();
+	}
+
+	private load() {
+		if (!existsSync(this.stateFile)) return;
+		try {
+			const state = JSON.parse(
+				readFileSync(this.stateFile, 'utf8')
+			) as PaperState;
+			if (
+				typeof state.balance !== 'number' ||
+				typeof state.nextId !== 'number' ||
+				!Array.isArray(state.orders) ||
+				!Array.isArray(state.algos) ||
+				!Array.isArray(state.positions)
+			) {
+				throw new Error('unexpected shape');
+			}
+			this.balance = state.balance;
+			this.nextId = state.nextId;
+			this.orders = new Map(state.orders);
+			this.algos = new Map(state.algos);
+			this.positions = new Map(state.positions);
+			this.leverage = new Map(state.leverage ?? []);
+			this.logger.log(
+				`paper state loaded: balance ${this.balance}, ${this.positions.size} positions`
+			);
+		} catch (error) {
+			const backup = `${this.stateFile}.corrupt-${Date.now()}`;
+			this.logger.error(
+				`paper state ${this.stateFile} is corrupt (${(error as Error).message}), moved to ${backup}, starting fresh`
+			);
+			try {
+				renameSync(this.stateFile, backup);
+			} catch {
+				this.logger.warn(`could not move ${this.stateFile}`);
+			}
+		}
+	}
+
+	private save() {
+		const state: PaperState = {
+			balance: this.balance,
+			nextId: this.nextId,
+			orders: [...this.orders],
+			algos: [...this.algos],
+			positions: [...this.positions],
+			leverage: [...this.leverage]
+		};
+		const tmp = `${this.stateFile}.tmp`;
+		mkdirSync(dirname(this.stateFile), { recursive: true });
+		writeFileSync(tmp, JSON.stringify(state));
+		renameSync(tmp, this.stateFile);
+	}
 
 	private id() {
 		return `paper-${Date.now()}-${this.nextId++}`;
@@ -50,6 +135,10 @@ export class PaperExchange implements ExchangeClient {
 
 	private key(symbol: string, side: Side) {
 		return `${symbol}:${side}`;
+	}
+
+	private symbolOf(key: string) {
+		return key.slice(0, key.lastIndexOf(':'));
 	}
 
 	symbolInfo(symbol: string) {
@@ -60,15 +149,37 @@ export class PaperExchange implements ExchangeClient {
 		return this.prices.lastPrice(symbol);
 	}
 
-	async availableUsdt() {
-		return this.balance;
+	private async feeRate(symbol: string) {
+		try {
+			const info = await this.prices.symbolInfo(symbol);
+			return info?.takerFee || DEFAULT_FEE;
+		} catch {
+			return DEFAULT_FEE;
+		}
 	}
 
-	async setLeverage() {}
+	private async chargeFee(symbol: string, price: number, qty: number) {
+		this.balance -= price * qty * (await this.feeRate(symbol));
+	}
 
-	private fill(order: PaperOrder, price: number) {
+	async availableUsdt() {
+		let margin = 0;
+		for (const [key, position] of this.positions) {
+			const leverage = this.leverage.get(this.symbolOf(key)) || 1;
+			margin += (position.entryPrice * position.size) / leverage;
+		}
+		return this.balance - margin;
+	}
+
+	async setLeverage(symbol: string, leverage: number) {
+		this.leverage.set(symbol, leverage);
+		this.save();
+	}
+
+	private async fill(order: PaperOrder, price: number) {
 		order.status = 'FILLED';
 		order.avgPrice = price;
+		await this.chargeFee(order.symbol, price, order.qty);
 		const key = this.key(order.symbol, order.side);
 		const current = this.positions.get(key);
 		const size = (current?.size ?? 0) + order.qty;
@@ -100,10 +211,14 @@ export class PaperExchange implements ExchangeClient {
 			status: 'NEW',
 			avgPrice: 0
 		};
-		this.orders.set(id, paper);
 		if (order.type === 'MARKET') {
-			this.fill(paper, await this.lastPrice(order.symbol));
+			const price = await this.lastPrice(order.symbol);
+			this.orders.set(id, paper);
+			await this.fill(paper, price);
+		} else {
+			this.orders.set(id, paper);
 		}
+		this.save();
 		this.logger.log(
 			`entry ${order.side} ${order.qty} ${order.symbol} ${order.type}`
 		);
@@ -121,6 +236,7 @@ export class PaperExchange implements ExchangeClient {
 			active: true
 		};
 		this.algos.set(algo.id, algo);
+		this.save();
 		return algo.id;
 	}
 
@@ -148,23 +264,34 @@ export class PaperExchange implements ExchangeClient {
 
 	async moveStop(orderId: string, triggerPrice: string) {
 		const algo = this.algos.get(orderId);
-		if (algo) algo.trigger = Number(triggerPrice);
+		if (!algo) return;
+		algo.trigger = Number(triggerPrice);
+		this.save();
 	}
 
 	async cancelOrder(_symbol: string, orderId: string) {
 		const order = this.orders.get(orderId);
-		if (order && order.status === 'NEW') order.status = 'CANCELED';
+		if (!order || order.status !== 'NEW') return;
+		order.status = 'CANCELED';
+		this.save();
 	}
 
 	async cancelAlgo(orderId: string) {
 		const algo = this.algos.get(orderId);
-		if (algo) algo.active = false;
+		if (!algo) return;
+		algo.active = false;
+		this.save();
 	}
 
-	async cancelProtectOrders(symbol: string, side: Side) {
+	private deactivate(symbol: string, side: Side) {
 		for (const algo of this.algos.values()) {
 			if (algo.symbol === symbol && algo.side === side) algo.active = false;
 		}
+	}
+
+	async cancelProtectOrders(symbol: string, side: Side) {
+		this.deactivate(symbol, side);
+		this.save();
 	}
 
 	async order(symbol: string, orderId: string): Promise<OrderState> {
@@ -174,7 +301,10 @@ export class PaperExchange implements ExchangeClient {
 			const price = await this.lastPrice(symbol);
 			const reached =
 				order.side === 'LONG' ? price <= order.price : price >= order.price;
-			if (reached) this.fill(order, order.price);
+			if (reached) {
+				await this.fill(order, order.price);
+				this.save();
+			}
 		}
 		return {
 			status: order.status,
@@ -183,7 +313,7 @@ export class PaperExchange implements ExchangeClient {
 		};
 	}
 
-	private reduce(symbol: string, side: Side, qty: number, price: number) {
+	private async reduce(symbol: string, side: Side, qty: number, price: number) {
 		const key = this.key(symbol, side);
 		const position = this.positions.get(key);
 		if (!position) return;
@@ -193,10 +323,11 @@ export class PaperExchange implements ExchangeClient {
 				? price - position.entryPrice
 				: position.entryPrice - price;
 		this.balance += diff * closed;
+		await this.chargeFee(symbol, price, closed);
 		position.size = Number((position.size - closed).toFixed(10));
 		if (position.size <= 0) {
 			this.positions.delete(key);
-			void this.cancelProtectOrders(symbol, side);
+			this.deactivate(symbol, side);
 		}
 	}
 
@@ -221,14 +352,22 @@ export class PaperExchange implements ExchangeClient {
 			const position = this.positions.get(key);
 			if (!position || !algo.active) continue;
 			algo.active = false;
-			this.reduce(symbol, side, algo.qty ?? position.size, algo.trigger);
+			const fillPrice =
+				side === 'LONG'
+					? Math.min(algo.trigger, price)
+					: Math.max(algo.trigger, price);
+			await this.reduce(symbol, side, algo.qty ?? position.size, fillPrice);
 		}
+		if (triggered.length) this.save();
 		const position = this.positions.get(key);
 		return position ? { ...position } : null;
 	}
 
 	async closePosition(symbol: string, side: Side, qty: string) {
-		this.reduce(symbol, side, Number(qty), await this.lastPrice(symbol));
-		return this.id();
+		const price = await this.lastPrice(symbol);
+		await this.reduce(symbol, side, Number(qty), price);
+		const id = this.id();
+		this.save();
+		return id;
 	}
 }
