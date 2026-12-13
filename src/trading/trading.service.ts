@@ -25,6 +25,7 @@ import {
 } from '../risk/risk';
 import { SettingsService } from '../signals/settings.service';
 import { NotifierService } from '../telegram/notifier.service';
+import { markets, scaleOf, scalePrice, scaleSignal } from './symbols';
 import { ACTIVE_STATUSES, clientId } from './trading.constants';
 
 @Injectable()
@@ -73,9 +74,9 @@ export class TradingService {
 		}
 	}
 
-	private async open({ signalId, postedAt, signal }: SignalParsedEvent) {
+	private async open({ signalId, postedAt, signal: raw }: SignalParsedEvent) {
 		const risk = this.config.risk;
-		const symbol = `${signal.symbol}USDT`;
+		let symbol = `${raw.symbol}USDT`;
 
 		if (await this.settings.isPaused())
 			return this.skip(signalId, symbol, 'bot is paused');
@@ -89,8 +90,11 @@ export class TradingService {
 			);
 		}
 
-		const info = await this.exchange.symbolInfo(symbol);
-		if (!info) return this.skip(signalId, symbol, 'not traded on WEEX');
+		const market = await this.findMarket(raw.symbol);
+		if (!market) return this.skip(signalId, symbol, 'not traded on WEEX');
+		const { info } = market;
+		symbol = market.symbol;
+		const signal = scaleSignal(raw, market.scale);
 
 		const price = await this.exchange.lastPrice(symbol);
 		const invalid = validateSignal(signal, price, risk.maxStopDistancePct);
@@ -242,16 +246,24 @@ export class TradingService {
 		let positions;
 		if (signalId !== null) {
 			positions = await this.prisma.position.findMany({
-				where: { signalId, status: { in: ACTIVE_STATUSES } }
+				where: { signalId, status: { in: ACTIVE_STATUSES } },
+				include: { signal: { select: { symbol: true } } }
 			});
 		} else if (update.symbol || update.all) {
 			positions = await this.prisma.position.findMany({
 				where: {
 					status: { in: ACTIVE_STATUSES },
 					signal: { channelId, topic },
-					...(update.symbol ? { symbol: `${update.symbol}USDT` } : {})
+					...(update.symbol
+						? {
+								symbol: {
+									in: markets(update.symbol).map(market => market.symbol)
+								}
+							}
+						: {})
 				},
-				orderBy: { createdAt: 'desc' }
+				orderBy: { createdAt: 'desc' },
+				include: { signal: { select: { symbol: true } } }
 			});
 		} else {
 			const open = await this.prisma.position.count({
@@ -288,7 +300,13 @@ export class TradingService {
 				} else if (update.action === 'BREAKEVEN') {
 					await this.moveStopToBreakeven(position.id);
 				} else if (update.price !== null) {
-					await this.moveStop(position.id, update.price);
+					await this.moveStop(
+						position.id,
+						scalePrice(
+							update.price,
+							scaleOf(position.symbol, position.signal.symbol)
+						)
+					);
 				}
 			} catch (error) {
 				await this.notifier.send(
@@ -296,6 +314,14 @@ export class TradingService {
 				);
 			}
 		}
+	}
+
+	private async findMarket(coin: string) {
+		for (const market of markets(coin)) {
+			const info = await this.exchange.symbolInfo(market.symbol);
+			if (info) return { ...market, info };
+		}
+		return null;
 	}
 
 	async moveStop(positionId: number, price: number) {
