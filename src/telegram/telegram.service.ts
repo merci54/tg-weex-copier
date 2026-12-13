@@ -17,6 +17,8 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { needsDialogs, parseChannel, replyToOf, topicOf } from './channel';
 
+const CATCH_UP_LIMIT = 300;
+
 @Injectable()
 export class TelegramService
 	implements OnApplicationBootstrap, OnApplicationShutdown
@@ -218,14 +220,22 @@ export class TelegramService
 		if (!client) return;
 		try {
 			for (const target of this.targets) {
-				const last = await this.prisma.rawMessage.findFirst({
-					where: { channelId: target.channelId },
-					orderBy: { messageId: 'desc' }
-				});
+				const own = target.topic !== null && target.topic !== 1;
+				const last =
+					(own
+						? await this.prisma.rawMessage.findFirst({
+								where: { channelId: target.channelId, topic: target.topic },
+								orderBy: { messageId: 'desc' }
+							})
+						: null) ??
+					(await this.prisma.rawMessage.findFirst({
+						where: { channelId: target.channelId },
+						orderBy: { messageId: 'desc' }
+					}));
 				if (!last) continue;
 				const messages = await client.getMessages(target.peer, {
 					minId: Number(last.messageId),
-					limit: 100,
+					limit: CATCH_UP_LIMIT,
 					...(target.topic && target.topic !== 1
 						? { replyTo: target.topic }
 						: {})
@@ -235,6 +245,12 @@ export class TelegramService
 					.sort((a, b) => a.id - b.id);
 				if (fresh.length) {
 					this.logger.log(`Caught up ${fresh.length} missed messages`);
+				}
+				if (messages.length >= CATCH_UP_LIMIT) {
+					this.alert(
+						'catch up',
+						`⚠️ Missed more than ${CATCH_UP_LIMIT} messages${target.topic ? ` in topic ${target.topic}` : ''}, older ones were skipped. Check the channel by hand`
+					);
 				}
 				for (const message of fresh) await this.handle(message, false);
 			}

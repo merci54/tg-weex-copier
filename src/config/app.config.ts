@@ -3,6 +3,23 @@ import { Injectable } from '@nestjs/common';
 
 const REQUIRED = ['DATABASE_URL', 'JWT_SECRET', 'ADMIN_PASSWORD'];
 
+const NUMERIC = [
+	'PORT',
+	'RISK_PER_TRADE_USD',
+	'RISK_PER_TRADE_PCT',
+	'FEE_RATE',
+	'MAX_LEVERAGE',
+	'MAX_OPEN_POSITIONS',
+	'DAILY_LOSS_LIMIT_USD',
+	'MAX_MARGIN_SHARE',
+	'ENTRY_TOLERANCE_PCT',
+	'LIMIT_ORDER_TTL_MIN',
+	'MAX_SIGNAL_AGE_MIN',
+	'MAX_STOP_DISTANCE_PCT',
+	'PAPER_BALANCE_USD',
+	'POSITION_POLL_SEC'
+];
+
 export function validateEnv(env: Record<string, unknown>) {
 	const missing = REQUIRED.filter(key => !env[key]);
 	if (missing.length) {
@@ -19,6 +36,18 @@ export function validateEnv(env: Record<string, unknown>) {
 		throw new Error(
 			'DRY_RUN=false needs WEEX_API_KEY, WEEX_API_SECRET, WEEX_API_PASSPHRASE'
 		);
+	}
+	const bad = NUMERIC.filter(key => {
+		const raw = env[key];
+		if (raw === undefined || raw === '') return false;
+		const value = Number(raw);
+		return !Number.isFinite(value) || value < 0;
+	});
+	if (bad.length) {
+		throw new Error(`Not a valid number in env: ${bad.join(', ')}`);
+	}
+	if (env['MAX_LEVERAGE'] !== undefined && Number(env['MAX_LEVERAGE']) < 1) {
+		throw new Error('MAX_LEVERAGE must be at least 1');
 	}
 	return env;
 }

@@ -123,7 +123,7 @@ WEEX, бумажная биржа. E2E поднимает приложение �
 1. Неделю в `DRY_RUN=true`, смотреть `/stats/channels` и уведомления.
 2. `npm run tg:dump` и проверить, что все сигналы канала распознаются.
 3. Демо-счёт WEEX (`api-sim`) с `DRY_RUN=false`.
-4. Боевой счёт с `RISK_PER_TRADE_USD=1`.
+4. Боевой счёт с `RISK_PER_TRADE_USD=1` и `RISK_PER_TRADE_PCT=0`.
 
 ## Бот в Telegram
 
