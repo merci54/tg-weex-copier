@@ -120,6 +120,24 @@ export function combine(parser: ParseResult, ai: ParseResult | null): Combined {
 			conflict: `parser says ${parser.action}, AI says ${ai.kind === 'update' ? ai.action : ai.kind}`
 		};
 	}
+	if (ai.kind === 'signal') {
+		return {
+			result: {
+				kind: 'none',
+				reason: 'AI sees a signal the parser cannot read'
+			},
+			source: 'ai',
+			conflict: `AI sees a signal the parser cannot read: ${ai.side} ${ai.symbol} stop ${ai.stop}`
+		};
+	}
+	if (ai.kind === 'update' && (ai.action === 'CLOSE' || ai.all)) {
+		const what = ai.all ? `${ai.action} on all positions` : ai.action;
+		return {
+			result: { kind: 'none', reason: 'AI alone cannot close positions' },
+			source: 'ai',
+			conflict: `AI sees ${what}, the parser sees nothing`
+		};
+	}
 	return {
 		result: ai,
 		source: ai.kind === 'none' ? 'both' : 'ai',

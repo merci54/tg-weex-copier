@@ -1,5 +1,14 @@
+import Anthropic from '@anthropic-ai/sdk';
+import { needsAi } from '../src/ai/ai.gate';
 import { type AiOutput, combine, fromAi } from '../src/ai/ai.result';
+import { ClaudeReader } from '../src/ai/claude.reader';
+import { parseMessage } from '../src/parser/signal.parser';
 import type { ParseResult } from '../src/parser/signal.types';
+
+jest.mock('@anthropic-ai/sdk', () => ({
+	__esModule: true,
+	default: jest.fn()
+}));
 
 const empty: AiOutput = {
 	kind: 'none',
@@ -112,9 +121,62 @@ describe('combine', () => {
 		expect(combined.conflict).toMatch(/AI sees none/);
 	});
 
-	it('takes a signal the parser missed', () => {
+	it('does not trade a signal only AI can read', () => {
 		const combined = combine({ kind: 'none', reason: 'no' }, signal);
-		expect(combined).toEqual({ result: signal, source: 'ai', conflict: null });
+		expect(combined.result.kind).toBe('none');
+		expect(combined.conflict).toMatch(
+			/AI sees a signal the parser cannot read/
+		);
+	});
+
+	it('does not close on AI alone', () => {
+		const close: ParseResult = {
+			kind: 'update',
+			action: 'CLOSE',
+			symbol: null,
+			price: null,
+			all: false,
+			partial: false,
+			percent: null,
+			take: null
+		};
+		const combined = combine({ kind: 'none', reason: 'no' }, close);
+		expect(combined.result.kind).toBe('none');
+		expect(combined.conflict).toMatch(/CLOSE/);
+	});
+
+	it('does not act on all positions on AI alone', () => {
+		const partial: ParseResult = {
+			kind: 'update',
+			action: 'PARTIAL',
+			symbol: null,
+			price: null,
+			all: true,
+			partial: true,
+			percent: 50,
+			take: null
+		};
+		const combined = combine({ kind: 'none', reason: 'no' }, partial);
+		expect(combined.result.kind).toBe('none');
+		expect(combined.conflict).toMatch(/all positions/);
+	});
+
+	it('takes a breakeven the parser missed', () => {
+		const breakeven: ParseResult = {
+			kind: 'update',
+			action: 'BREAKEVEN',
+			symbol: 'XRP',
+			price: null,
+			all: false,
+			partial: false,
+			percent: null,
+			take: null
+		};
+		expect(combine({ kind: 'none', reason: 'no' }, breakeven)).toEqual({
+			result: breakeven,
+			source: 'ai',
+			conflict: null
+		});
 	});
 
 	it('lets AI veto a parser update', () => {
@@ -147,5 +209,40 @@ describe('combine', () => {
 		const combined = combine(close, { ...close, action: 'BREAKEVEN' });
 		expect(combined.result.kind).toBe('none');
 		expect(combined.conflict).toMatch(/BREAKEVEN/);
+	});
+});
+
+describe('needsAi', () => {
+	it('asks AI when the parser found something', () => {
+		const text = 'Стоп в бу';
+		expect(needsAi(text, parseMessage(text))).toBe(true);
+	});
+
+	it.each([
+		'ETH лонг от поддержки',
+		'Вход сегодня не дали',
+		'Тейк почти',
+		'Закрыл руками',
+		'Ставлю в безубыток',
+		'Фиксирую',
+		'sell the news'
+	])('asks AI on a cue in "%s"', text => {
+		expect(needsAi(text, { kind: 'none', reason: 'no' })).toBe(true);
+	});
+
+	it.each(['Всем доброе утро!', 'Рынок сегодня скучный', 'Будет интересно'])(
+		'skips AI on chatter "%s"',
+		text => {
+			expect(needsAi(text, { kind: 'none', reason: 'no' })).toBe(false);
+		}
+	);
+});
+
+describe('ClaudeReader', () => {
+	it('fails fast without retries', () => {
+		new ClaudeReader('test-key', 'test-model');
+		expect(Anthropic).toHaveBeenCalledWith(
+			expect.objectContaining({ timeout: 20_000, maxRetries: 0 })
+		);
 	});
 });

@@ -1,3 +1,4 @@
+import { needsAi } from '../ai/ai.gate';
 import { Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import {
@@ -16,6 +17,8 @@ import { parseMessage } from '../parser/signal.parser';
 import type { ParseResult, ParsedSignal } from '../parser/signal.types';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotifierService } from '../telegram/notifier.service';
+
+const STALE_UPDATE_MIN = 15;
 
 export function editedFields(
 	saved: {
@@ -79,6 +82,13 @@ export class SignalsService {
 
 	private async apply(message: MessageReceivedEvent, result: ParseResult) {
 		if (result.kind === 'update' && !message.edited) {
+			const ageMin = (Date.now() - message.postedAt.getTime()) / 60000;
+			if (ageMin > STALE_UPDATE_MIN) {
+				await this.notifier.send(
+					`⏭ Old update "${result.action}" from ${Math.round(ageMin)} min ago was not applied, check it by hand`
+				);
+				return;
+			}
 			const event: UpdateParsedEvent = {
 				channelId: message.channelId,
 				messageId: message.messageId,
@@ -165,7 +175,7 @@ export class SignalsService {
 
 	async analyze(message: MessageReceivedEvent): Promise<ParseResult> {
 		const parsed = parseMessage(message.text);
-		if (!this.reader.enabled) return parsed;
+		if (!this.reader.enabled || !needsAi(message.text, parsed)) return parsed;
 		let ai: ParseResult | null = null;
 		try {
 			ai = await this.reader.read(

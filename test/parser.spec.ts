@@ -400,3 +400,95 @@ describe('leverage and update fixes', () => {
 		});
 	});
 });
+
+describe('mixed lines and junk numbers', () => {
+	it('reads the stop only after the stop word', () => {
+		expect(
+			asSignal('#BTC LONG\nВход 65000, стоп 64000\nЦели 66000, 67000')
+		).toMatchObject({ entry: 65000, stop: 64000, targets: [66000, 67000] });
+	});
+
+	it('reads the entry after the entry word on a stop line', () => {
+		expect(
+			asSignal('#BTC SHORT\nСтоп 66000, вход 65000\nТейк 64000')
+		).toMatchObject({ entry: 65000, stop: 66000, targets: [64000] });
+	});
+
+	it('splits a stop and a target on one line', () => {
+		expect(asSignal('#BTC LONG\nВход 65000\nSL 64000 TP 66000')).toMatchObject({
+			entry: 65000,
+			stop: 64000,
+			targets: [66000]
+		});
+	});
+
+	it('drops a risk reward ratio from targets', () => {
+		expect(
+			asSignal('#BTC SHORT\nВход 65000\nСтоп 66000\nТейк 64000 (RR 1:3)')
+		).toMatchObject({ targets: [64000] });
+	});
+
+	it.each(['15m', '1h', '4H', '1D', '15м'])('drops the timeframe %s', tf => {
+		expect(
+			asSignal(`#BTC SHORT ${tf}\nВход 65000\nСтоп 66000\nТейк 64000 ${tf}`)
+		).toMatchObject({ entry: 65000, stop: 66000, targets: [64000] });
+	});
+
+	it('keeps a target followed by a dot', () => {
+		expect(
+			asSignal('#BTC LONG\nВход 65000\nСтоп 64000\nТейки: 66000. 67000. 68000')
+		).toMatchObject({ targets: [66000, 67000, 68000] });
+	});
+
+	it('still drops small list numbers with a dot', () => {
+		expect(
+			asSignal('#BTC LONG\nВход 65000\nСтоп 64000\nТейки:\n1. 66000\n2. 67000')
+		).toMatchObject({ targets: [66000, 67000] });
+	});
+});
+
+describe('negations and stop moves', () => {
+	it.each(['Не закрыл, держу', 'BTC закрыть не успел', 'не закрываю'])(
+		'does not close on "%s"',
+		text => {
+			expect(parseMessage(text).kind).toBe('none');
+		}
+	);
+
+	it('does not take the take number as a stop price', () => {
+		expect(parseMessage('Переношу стоп на тейк 1').kind).toBe('none');
+	});
+
+	it('skips a number followed by РАЗ', () => {
+		expect(parseMessage('Двигаю стоп в 2 раза ближе, на 3050')).toMatchObject({
+			action: 'MOVE_STOP',
+			price: 3050
+		});
+	});
+});
+
+describe('validateSignal: far targets', () => {
+	it('rejects a target more than 60% away from entry', () => {
+		const signal: ParsedSignal = {
+			kind: 'signal',
+			symbol: 'BTC',
+			side: 'LONG',
+			entry: 100,
+			stop: 95,
+			targets: [110, 170]
+		};
+		expect(validateSignal(signal, 100, 10)).toMatch(/170.*60%/);
+	});
+
+	it('uses the market price when entry is empty', () => {
+		const signal: ParsedSignal = {
+			kind: 'signal',
+			symbol: 'BTC',
+			side: 'SHORT',
+			entry: null,
+			stop: 105,
+			targets: [90, 30]
+		};
+		expect(validateSignal(signal, 100, 10)).toMatch(/30.*60%/);
+	});
+});

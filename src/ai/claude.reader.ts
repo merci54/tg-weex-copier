@@ -42,7 +42,7 @@ export class ClaudeReader {
 		private readonly model: string
 	) {
 		this.client = apiKey
-			? new Anthropic({ apiKey, timeout: 60_000, maxRetries: 2 })
+			? new Anthropic({ apiKey, timeout: 20_000, maxRetries: 0 })
 			: null;
 	}
 

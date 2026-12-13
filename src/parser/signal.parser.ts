@@ -28,6 +28,12 @@ const NOISE = word(
 );
 const FULL = word('ПОЛНОСТЬЮ|ВСЁ|ВСЕ|FULL|FULLY');
 const PARTIAL = /\d+\s*%|(?<![А-ЯЁ])ЧАСТ|(?<![А-ЯЁ])ФИКС/u;
+const NEGATED =
+	/(?<![А-ЯЁ])НЕ\s+(?:ЗАКРЫ|УСПЕ|ФИКС)|(?<![А-ЯЁ])(?:ЗАКРЫ(?:ВА)?ТЬ|ФИКСИРОВАТЬ)\s+НЕ(?![А-ЯЁ])/u;
+const TAKE_REF =
+	/(?<![A-ZА-ЯЁ])(?:ТЕЙК|TAKE|ЦЕЛ|TP|ТП)[А-ЯЁA-Z]*\s*№?\s*\d{1,2}(?![\d.])|\d+(?:\.\d+)?\s*-?[А-ЯЁ]{0,2}\s*(?:РАЗ|ТЕЙК|ЦЕЛ|TP|ТП)[А-ЯЁA-Z]*/gu;
+const STOP_TARGET =
+	/(?<![A-ZА-ЯЁ])(?:НА|В)\s+(\d+(?:\.\d+)?)(?![\d.])(?!\s*-?[А-ЯЁ]{0,2}\s*(?:РАЗ|ТЕЙК|ЦЕЛ|TP|ТП))/u;
 const ADVICE =
 	/(?<![А-ЯЁ])(?:МОЖНО|РЕКОМЕНД|СОВЕТУЮ|Я БЫ|ПОКА НЕ|НЕ СТАВЛЮ|НЕ ДВИГАЮ|НЕ ЗАКРЫВАЮ)/u;
 const BREAKEVEN_PHRASE =
@@ -56,6 +62,30 @@ const TAKE_FIX =
 	/(?<![А-ЯЁ])(?:ЗАКРЫЛ|ЗАКРЫЛИ|ЗАКРЫВАЮ|ЗАКРЫВАЕМ)\s+(?:ПЕРВ|ВТОР|ТРЕТ|ЧЕТВ)[А-ЯЁ]*\s+(?:ТЕЙК|ЦЕЛ|TP|ТП)/u;
 const ALL_POSITIONS = /(?<![А-ЯЁ])(?:ПО\s+)?ВСЕМ\s+(?:ПОЗ|ПОЗИЦИЯМ|СДЕЛКАМ)/u;
 const TARGET_LABEL = /(?:TP|ТП|ЦЕЛЬ|TARGET)\s*№?\s*\d*/gu;
+const RISK_REWARD =
+	/(?:RR|R\/R|R:R|РР)\s*[=:]?\s*\d+(?:[.,]\d+)?\s*[:/]\s*\d+(?:[.,]\d+)?/gu;
+const TIMEFRAME =
+	/(?<![\d.A-ZА-ЯЁ])\d+\s?(?:MIN|МИН|M|H|D|W|М|Ч|Д)(?![A-ZА-ЯЁ0-9])/gu;
+const LIST_INDEX =
+	/(?:^|(?<![A-ZА-ЯЁ])(?:ЦЕЛ[А-ЯЁ]*|ТЕЙК[А-ЯЁ]*|TAKES?|TARGETS?|TP|ТП)\s*:?\s*)\d{1,2}\s*[.:]\s|(?:^|\s)\d{1,2}\s*\)\s/gmu;
+
+type Part = 'entry' | 'stop' | 'target';
+const PARTS: [Part, RegExp][] = [
+	['entry', ENTRY],
+	['stop', STOP],
+	['target', TARGET]
+];
+
+export const CUES: RegExp[] = [
+	LONG,
+	SHORT,
+	ENTRY,
+	STOP,
+	TARGET,
+	BREAKEVEN,
+	CLOSE,
+	/(?<![А-ЯЁ])(?:ЗАКРЫ|ФИКС|БЕЗУБЫТ)/u
+];
 
 const CYRILLIC_TO_LATIN: Record<string, string> = {
 	А: 'A',
@@ -123,12 +153,39 @@ export function normalize(text: string) {
 
 function numbers(line: string) {
 	const cleaned = line
-		.replace(/(?:TP|ТП|ЦЕЛЬ|TARGET)\s*№?\s*\d+/gu, ' ')
-		.replace(/(?:^|\s)\d+\s*[).:]\s/gu, ' ')
+		.replace(RISK_REWARD, ' ')
+		.replace(TIMEFRAME, ' ')
+		.replace(/(?:TP|ТП|ЦЕЛЬ|TARGET)\s*№?\s*\d{1,2}(?![\d.])/gu, ' ')
+		.replace(LIST_INDEX, ' ')
 		.replace(/\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\s*%/g, ' ')
 		.replace(/\d+(?:\.\d+)?\s*%/g, ' ')
 		.replace(/(?<![A-ZА-ЯЁ])[XХ]\s*\d+|\d+\s*[XХ](?![A-ZА-ЯЁ])/gu, ' ');
 	return (cleaned.match(/\d+(?:\.\d+)?/g) ?? []).map(Number).filter(n => n > 0);
+}
+
+function segments(line: string) {
+	const marks: { part: Part; index: number; end: number }[] = [];
+	for (const [part, pattern] of PARTS) {
+		for (const match of line.matchAll(new RegExp(pattern.source, 'gu'))) {
+			marks.push({
+				part,
+				index: match.index,
+				end: match.index + match[0].length
+			});
+		}
+	}
+	marks.sort((a, b) => a.index - b.index);
+	const kept = marks.filter(
+		(mark, i) => i === 0 || mark.index >= marks[i - 1]!.end
+	);
+	return kept.map((mark, i) => ({
+		part: mark.part,
+		text: line.slice(mark.index, kept[i + 1]?.index ?? line.length)
+	}));
+}
+
+function stopNumbers(segment: string) {
+	return numbers(segment.replace(STOP, ' '));
 }
 
 function findSymbol(text: string) {
@@ -195,28 +252,27 @@ function parseSignal(text: string, lines: string[]): ParseResult {
 			inTargets = false;
 			continue;
 		}
-		if (STOP.test(line) && !TARGET.test(line)) {
-			inTargets = false;
-			const value = numbers(line.replace(STOP, ' '))[0];
-			if (value !== undefined && stop === null) stop = value;
-			continue;
-		}
-		if (TARGET.test(line)) {
-			inTargets = true;
-			targets.push(...numbers(line));
-			continue;
-		}
-		if (ENTRY.test(line)) {
-			inTargets = false;
-			if (MARKET.test(line)) continue;
-			const values = numbers(line);
-			if (values.length >= 2) {
-				entry = (values[0]! + values[1]!) / 2;
-			} else if (values.length === 1) {
-				entry = values[0]!;
+		const parts = segments(line);
+		for (const { part, text: segment } of parts) {
+			if (part === 'stop') {
+				inTargets = false;
+				const value = stopNumbers(segment)[0];
+				if (value !== undefined && stop === null) stop = value;
+			} else if (part === 'target') {
+				inTargets = true;
+				targets.push(...numbers(segment));
+			} else {
+				inTargets = false;
+				if (MARKET.test(segment)) continue;
+				const values = numbers(segment);
+				if (values.length >= 2) {
+					entry = (values[0]! + values[1]!) / 2;
+				} else if (values.length === 1) {
+					entry = values[0]!;
+				}
 			}
-			continue;
 		}
+		if (parts.length) continue;
 		if (inTargets) {
 			if (/[A-ZА-ЯЁ]/u.test(line.replace(TARGET_LABEL, ' '))) {
 				inTargets = false;
@@ -253,14 +309,13 @@ function stopPrice(text: string) {
 	for (const pattern of [STOP, MOVE]) {
 		const match = pattern.exec(text);
 		if (!match) continue;
-		const value = numbers(
-			text.slice(match.index + match[0].length).replace(STOP, ' ')
-		)[0];
+		const rest = text.slice(match.index + match[0].length);
+		const target = STOP_TARGET.exec(rest);
+		if (target) return Number(target[1]);
+		const value = numbers(rest.replace(TAKE_REF, ' ').replace(STOP, ' '))[0];
 		if (value !== undefined) return value;
 	}
-	return numbers(
-		text.replace(/(?:ТЕЙК|TAKE)[А-ЯЁA-Z]*\s*№?\s*\d+/gu, ' ').replace(STOP, ' ')
-	)[0];
+	return numbers(text.replace(TAKE_REF, ' ').replace(STOP, ' '))[0];
 }
 
 function parseUpdate(text: string): ParseResult | null {
@@ -268,9 +323,11 @@ function parseUpdate(text: string): ParseResult | null {
 	let price: number | null = null;
 
 	if (ADVICE.test(text)) return null;
+	const negated = NEGATED.test(text);
 	const partClose =
 		PARTIAL.test(text) || TAKE_FIX.test(text) || FRACTION_FIX.test(text);
-	const isClose = CLOSE.test(text) && (FULL.test(text) || !partClose);
+	const isClose =
+		!negated && CLOSE.test(text) && (FULL.test(text) || !partClose);
 
 	if (isClose) {
 		action = 'CLOSE';
@@ -288,6 +345,7 @@ function parseUpdate(text: string): ParseResult | null {
 	}
 	const partial =
 		!isClose &&
+		!negated &&
 		(PART_FIX.test(text) || TAKE_FIX.test(text) || FRACTION_FIX.test(text));
 	if (!action && partial && text.length <= 150) action = 'PARTIAL';
 	if (!action && CANCEL_LIMIT.test(text) && text.length <= 200) {
@@ -321,8 +379,11 @@ export function parseMessage(raw: string): ParseResult {
 	const lines = text.split('\n').map(line => line.trim());
 
 	const hasSide = findSide(text) !== null;
-	const hasStopNumber = lines.some(
-		line => STOP.test(line) && numbers(line.replace(STOP, ' ')).length > 0
+	const hasStopNumber = lines.some(line =>
+		segments(line).some(
+			({ part, text: segment }) =>
+				part === 'stop' && stopNumbers(segment).length > 0
+		)
 	);
 	if (hasSide && hasStopNumber) {
 		return parseSignal(text, lines);
