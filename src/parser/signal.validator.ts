@@ -18,11 +18,11 @@ export function validateSignal(
 	if (wrongTarget !== undefined) {
 		return `target ${wrongTarget} is on the wrong side of entry ${entry}`;
 	}
-	const farTarget = signal.targets.find(
-		target => Math.abs(target - entry) / entry > 0.6
+	const farTarget = signal.targets.find(target =>
+		isLong ? target > entry * 3 : target < entry * 0.05
 	);
 	if (farTarget !== undefined) {
-		return `target ${farTarget} is more than 60% away from entry ${entry}`;
+		return `target ${farTarget} is too far from entry ${entry}`;
 	}
 	const distancePct = (Math.abs(entry - signal.stop) / entry) * 100;
 	if (distancePct > maxStopDistancePct) {

@@ -74,7 +74,7 @@ describe('leverage', () => {
 		expect(maxSafeLeverage(100, 90)).toBe(6);
 	});
 
-	it('takes the highest safe leverage so margin stays small', () => {
+	it('picks the lowest leverage that fits the margin budget', () => {
 		const result = chooseLeverage({
 			entry: 0.7162,
 			stop: 0.69,
@@ -83,64 +83,37 @@ describe('leverage', () => {
 			maxMarginShare: 0.3,
 			maxLeverage: 20
 		});
-		expect(result).toMatchObject({ ok: true, leverage: 16 });
-		if (result.ok) expect(result.margin.toNumber()).toBeCloseTo(24.89, 2);
+		expect(result).toMatchObject({ ok: true, leverage: 14 });
 	});
 
-	it('never goes above the leverage cap', () => {
+	it('takes more leverage so margin is left for other positions', () => {
 		const result = chooseLeverage({
 			entry: 47700,
 			stop: 46700,
 			qty: 0.027,
 			availableUsd: 1000,
 			maxMarginShare: 0.3,
-			maxLeverage: 10
+			maxLeverage: 200,
+			freeSlots: 10
 		});
-		expect(result).toMatchObject({ ok: true, leverage: 10 });
+		expect(result).toMatchObject({ ok: true, leverage: 15 });
+		if (result.ok) expect(result.margin.toNumber()).toBeLessThan(90);
 	});
 
-	it('limits margin to a share of free balance', () => {
-		expect(marginBudget(700, 0.3).toNumber()).toBe(210);
-		expect(marginBudget(700, 1).toNumber()).toBe(630);
+	it('gives the last free slots a bigger share', () => {
+		expect(marginBudget(700, 0.3, 7).toNumber()).toBe(90);
+		expect(marginBudget(700, 0.3, 1).toNumber()).toBe(210);
 	});
 
-	it('fits several $15 trades into $298', () => {
-		let available = 298;
-		let opened = 0;
-		for (const stop of [99.5, 99, 98, 97, 95, 92, 99, 98]) {
-			const size = positionSize({
-				entry: 100,
-				stop,
-				riskUsd: 15,
-				feeRate: 0.0008,
-				qtyStep: 0.001,
-				minQty: 0.001
-			});
-			const result = chooseLeverage({
-				entry: 100,
-				stop,
-				qty: size.qty,
-				availableUsd: available,
-				maxMarginShare: 0.3,
-				maxLeverage: 200
-			});
-			if (!result.ok) break;
-			expect(result.margin.toNumber()).toBeLessThan(30);
-			available -= result.margin.toNumber();
-			opened++;
-		}
-		expect(opened).toBe(8);
-		expect(available).toBeGreaterThan(60);
-	});
-
-	it('refuses when the stop is too wide for any leverage', () => {
+	it('still refuses when the stop is too close to liquidation', () => {
 		const result = chooseLeverage({
 			entry: 100,
-			stop: 30,
-			qty: 1,
+			stop: 90,
+			qty: 30,
 			availableUsd: 1000,
 			maxMarginShare: 0.3,
-			maxLeverage: 200
+			maxLeverage: 200,
+			freeSlots: 10
 		});
 		expect(result.ok).toBe(false);
 	});
@@ -153,6 +126,56 @@ describe('leverage', () => {
 			availableUsd: 20,
 			maxMarginShare: 0.3,
 			maxLeverage: 20
+		});
+		expect(result.ok).toBe(false);
+	});
+	it('splits $298 into six $10 trades with low leverage', () => {
+		let available = 298;
+		const leverages: number[] = [];
+		for (const stop of [99, 98, 97, 95, 92, 98.5]) {
+			const size = positionSize({
+				entry: 100,
+				stop,
+				riskUsd: 10,
+				feeRate: 0.0008,
+				qtyStep: 0.001,
+				minQty: 0.001
+			});
+			const result = chooseLeverage({
+				entry: 100,
+				stop,
+				qty: size.qty,
+				availableUsd: available,
+				maxMarginShare: 1,
+				maxLeverage: 20,
+				freeSlots: 6 - leverages.length
+			});
+			expect(result.ok).toBe(true);
+			if (!result.ok) return;
+			leverages.push(result.leverage);
+			available -= result.margin.toNumber();
+		}
+		expect(Math.max(...leverages)).toBeLessThanOrEqual(20);
+		expect(available).toBeGreaterThan(0);
+	});
+
+	it('skips a 0.5% stop at x20 because its slot is too small', () => {
+		const size = positionSize({
+			entry: 100,
+			stop: 99.5,
+			riskUsd: 10,
+			feeRate: 0.0008,
+			qtyStep: 0.001,
+			minQty: 0.001
+		});
+		const result = chooseLeverage({
+			entry: 100,
+			stop: 99.5,
+			qty: size.qty,
+			availableUsd: 298,
+			maxMarginShare: 1,
+			maxLeverage: 20,
+			freeSlots: 6
 		});
 		expect(result.ok).toBe(false);
 	});

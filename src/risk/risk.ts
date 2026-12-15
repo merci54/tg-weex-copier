@@ -64,14 +64,17 @@ export interface LeverageInput {
 	availableUsd: Num;
 	maxMarginShare: Num;
 	maxLeverage: number;
+	freeSlots?: number;
 }
 
-export function marginBudget(availableUsd: Num, maxMarginShare: Num) {
+export function marginBudget(
+	availableUsd: Num,
+	maxMarginShare: Num,
+	freeSlots = 1
+) {
 	const available = new Decimal(availableUsd);
-	return Decimal.min(
-		available.mul(maxMarginShare),
-		available.mul(MARGIN_RESERVE)
-	);
+	const perSlot = available.mul(MARGIN_RESERVE).div(Math.max(1, freeSlots));
+	return Decimal.min(available.mul(maxMarginShare), perSlot);
 }
 
 export function maxSafeLeverage(entry: Num, stop: Num) {
@@ -85,22 +88,29 @@ export function maxSafeLeverage(entry: Num, stop: Num) {
 
 export function chooseLeverage(input: LeverageInput) {
 	const notional = new Decimal(input.qty).mul(input.entry);
-	const budget = marginBudget(input.availableUsd, input.maxMarginShare);
-	const leverage = Math.min(
+	const budget = marginBudget(
+		input.availableUsd,
+		input.maxMarginShare,
+		input.freeSlots
+	);
+	const limit = Math.min(
 		input.maxLeverage,
 		maxSafeLeverage(input.entry, input.stop)
 	);
-	if (leverage < 1) {
-		return { ok: false as const, reason: 'Stop too wide for any leverage' };
-	}
-	const margin = notional.div(leverage);
-	if (budget.lte(0) || margin.gt(budget)) {
+	if (budget.lte(0) || limit < 1) {
 		return {
 			ok: false as const,
-			reason: `Not enough free margin: needs $${margin.toFixed(2)} at x${leverage}, can use $${Decimal.max(budget, 0).toFixed(2)}`
+			reason: 'Not enough money or stop too wide for any leverage'
 		};
 	}
-	return { ok: true as const, leverage, margin };
+	const needed = Math.max(1, Math.ceil(notional.div(budget).toNumber()));
+	if (needed > limit) {
+		return {
+			ok: false as const,
+			reason: `Not enough money: needs x${needed}, safe max is x${limit}`
+		};
+	}
+	return { ok: true as const, leverage: needed, margin: notional.div(needed) };
 }
 
 const DEFAULT_SPLITS: Record<number, number[]> = {

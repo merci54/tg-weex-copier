@@ -468,27 +468,48 @@ describe('negations and stop moves', () => {
 });
 
 describe('validateSignal: far targets', () => {
-	it('rejects a target more than 60% away from entry', () => {
+	it('keeps the far shitcoin targets the channel really posts', () => {
+		const long: ParsedSignal = {
+			kind: 'signal',
+			symbol: 'IRYS',
+			side: 'LONG',
+			entry: null,
+			stop: 0.0413,
+			targets: [0.04595, 0.0487, 0.05965, 0.077]
+		};
+		expect(validateSignal(long, 0.04315, 15)).toBeNull();
+		const short: ParsedSignal = {
+			kind: 'signal',
+			symbol: 'SYN',
+			side: 'SHORT',
+			entry: null,
+			stop: 0.3385,
+			targets: [0.253, 0.198, 0.0541]
+		};
+		expect(validateSignal(short, 0.3168, 15)).toBeNull();
+	});
+
+	it('rejects a long target more than 3x the entry', () => {
 		const signal: ParsedSignal = {
 			kind: 'signal',
 			symbol: 'BTC',
 			side: 'LONG',
 			entry: 100,
 			stop: 95,
-			targets: [110, 170]
+			targets: [110, 1700]
 		};
-		expect(validateSignal(signal, 100, 10)).toMatch(/170.*60%/);
+		expect(validateSignal(signal, 100, 10)).toMatch(/1700.*too far/);
 	});
 
-	it('uses the market price when entry is empty', () => {
+	it('rejects a short target below 5% of the market price', () => {
 		const signal: ParsedSignal = {
 			kind: 'signal',
 			symbol: 'BTC',
 			side: 'SHORT',
 			entry: null,
 			stop: 105,
-			targets: [90, 30]
+			targets: [90, 3]
 		};
-		expect(validateSignal(signal, 100, 10)).toMatch(/30.*60%/);
+		expect(validateSignal(signal, 100, 10)).toMatch(/3 .*too far/);
 	});
 });

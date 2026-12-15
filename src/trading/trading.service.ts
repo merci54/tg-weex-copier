@@ -176,7 +176,8 @@ export class TradingService {
 			qty: size.qty,
 			availableUsd: available,
 			maxMarginShare: risk.maxMarginShare,
-			maxLeverage: Math.min(risk.maxLeverage, info.maxLeverage)
+			maxLeverage: Math.min(risk.maxLeverage, info.maxLeverage),
+			freeSlots: Math.max(1, risk.maxOpenPositions - active.length)
 		});
 		if (!leverage.ok) return this.skip(signalId, symbol, leverage.reason);
 
