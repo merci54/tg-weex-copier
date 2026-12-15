@@ -106,6 +106,7 @@ export interface StatusInfo {
 	maxOpen: number;
 	riskUsd: number;
 	riskPct: number;
+	riskByTopic?: [number, number][];
 	lossToday: number;
 	lossLimit: number;
 	maxLeverage: number;
@@ -120,6 +121,9 @@ export function formatStatus(info: StatusInfo) {
 		`Баланс: ${info.balance === null ? '—' : `$${info.balance.toFixed(2)}`}`,
 		`Открыто ${info.open} из ${info.maxOpen}`,
 		`Риск на сделку: ${info.riskPct > 0 ? `${info.riskPct}% баланса` : `$${info.riskUsd}`}, плечо до x${info.maxLeverage}`,
+		...(info.riskByTopic ?? []).map(
+			([topic, usd]) => `Риск в ветке ${topic}: $${usd}`
+		),
 		`Убыток сегодня $${info.lossToday.toFixed(2)} из лимита $${info.lossLimit}`
 	].join('\n');
 }

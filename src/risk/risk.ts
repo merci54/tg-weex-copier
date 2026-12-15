@@ -189,11 +189,25 @@ export function breakevenPrice(
 		: e.mul(new Decimal(1).minus(buffer));
 }
 
+export function parseTopicRisk(raw: string) {
+	const map = new Map<number, number>();
+	for (const part of raw.split(',')) {
+		const item = part.trim();
+		if (!item) continue;
+		const match = /^(\d+)\s*:\s*(\d+(?:\.\d+)?)$/.exec(item);
+		if (!match) return null;
+		map.set(Number(match[1]), Number(match[2]));
+	}
+	return map;
+}
+
 export function riskAmount(input: {
 	pct: number;
 	usd: number;
 	balance: number;
+	topicUsd?: number;
 }) {
+	if (input.topicUsd !== undefined) return input.topicUsd;
 	if (input.pct > 0) {
 		return new Decimal(input.balance)
 			.mul(input.pct)

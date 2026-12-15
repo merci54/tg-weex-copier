@@ -167,6 +167,7 @@ export class SignalsService {
 		const event: SignalParsedEvent = {
 			signalId: signal.id,
 			channelId: message.channelId,
+			topic: message.topic ?? null,
 			postedAt: message.postedAt,
 			signal: result
 		};

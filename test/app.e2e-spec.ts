@@ -281,9 +281,16 @@ describe('App (e2e)', () => {
 		expect(await status(10n)).toBe('CLOSED');
 		expect(await status(11n)).toBe('PENDING');
 		const signal = await prisma.signal.findFirstOrThrow({
-			where: { channelId: channel.id, messageId: 11n }
+			where: { channelId: channel.id, messageId: 11n },
+			include: { position: true }
 		});
 		expect(signal.topic).toBe(110);
+		expect(Number(signal.position?.riskUsd)).toBe(0.5);
+		const other = await prisma.signal.findFirstOrThrow({
+			where: { channelId: channel.id, messageId: 10n },
+			include: { position: true }
+		});
+		expect(Number(other.position?.riskUsd)).toBe(1);
 	});
 
 	it('sends a coin WEEX blocks over the API to open by hand', async () => {

@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { Injectable } from '@nestjs/common';
+import { parseTopicRisk } from '../risk/risk';
 
 const REQUIRED = ['DATABASE_URL', 'JWT_SECRET', 'ADMIN_PASSWORD'];
 
@@ -45,6 +46,12 @@ export function validateEnv(env: Record<string, unknown>) {
 	});
 	if (bad.length) {
 		throw new Error(`Not a valid number in env: ${bad.join(', ')}`);
+	}
+	if (
+		typeof env['RISK_BY_TOPIC'] === 'string' &&
+		!parseTopicRisk(env['RISK_BY_TOPIC'])
+	) {
+		throw new Error('RISK_BY_TOPIC must look like 110:8,86:5');
 	}
 	if (env['MAX_LEVERAGE'] !== undefined && Number(env['MAX_LEVERAGE']) < 1) {
 		throw new Error('MAX_LEVERAGE must be at least 1');
@@ -127,6 +134,8 @@ export class AppConfig {
 		return {
 			riskPerTradeUsd: this.num('RISK_PER_TRADE_USD', 1),
 			riskPerTradePct: this.num('RISK_PER_TRADE_PCT', 0),
+			riskByTopic:
+				parseTopicRisk(this.str('RISK_BY_TOPIC')) ?? new Map<number, number>(),
 			feeRate: this.num('FEE_RATE', 0.0008),
 			maxLeverage: this.num('MAX_LEVERAGE', 20),
 			maxOpenPositions: this.num('MAX_OPEN_POSITIONS', 3),

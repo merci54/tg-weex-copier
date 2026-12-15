@@ -17,6 +17,7 @@ export interface MessageReceivedEvent {
 export interface SignalParsedEvent {
 	signalId: number;
 	channelId: number;
+	topic: number | null;
 	postedAt: Date;
 	signal: ParsedSignal;
 }

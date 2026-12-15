@@ -82,7 +82,12 @@ export class TradingService {
 		}
 	}
 
-	private async open({ signalId, postedAt, signal: raw }: SignalParsedEvent) {
+	private async open({
+		signalId,
+		topic,
+		postedAt,
+		signal: raw
+	}: SignalParsedEvent) {
 		const risk = this.config.risk;
 		let symbol = `${raw.symbol}USDT`;
 
@@ -149,7 +154,8 @@ export class TradingService {
 		const riskUsd = riskAmount({
 			pct: risk.riskPerTradePct,
 			usd: risk.riskPerTradeUsd,
-			balance: available
+			balance: available,
+			topicUsd: topic === null ? undefined : risk.riskByTopic.get(topic)
 		});
 		if (riskUsd <= 0) {
 			return this.skip(signalId, symbol, 'no balance to risk');

@@ -264,6 +264,7 @@ export class BotService
 			maxOpen: risk.maxOpenPositions,
 			riskUsd: risk.riskPerTradeUsd,
 			riskPct: risk.riskPerTradePct,
+			riskByTopic: [...risk.riskByTopic],
 			lossToday: await this.trading.lossToday(),
 			lossLimit: risk.dailyLossLimitUsd,
 			maxLeverage: risk.maxLeverage

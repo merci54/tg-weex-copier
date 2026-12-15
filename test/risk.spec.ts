@@ -15,6 +15,7 @@ import {
 	splitQty,
 	stepFromPrecision,
 	riskAmount,
+	parseTopicRisk,
 	takesLeft,
 	takeSplit
 } from '../src/risk/risk';
@@ -247,6 +248,27 @@ describe('riskAmount', () => {
 
 	it('uses fixed dollars when percent is off', () => {
 		expect(riskAmount({ pct: 0, usd: 50, balance: 1000 })).toBe(50);
+	});
+
+	it('takes the topic risk over the default', () => {
+		expect(riskAmount({ pct: 0, usd: 15, balance: 298, topicUsd: 8 })).toBe(8);
+		expect(riskAmount({ pct: 2, usd: 15, balance: 1000, topicUsd: 8 })).toBe(8);
+	});
+});
+
+describe('parseTopicRisk', () => {
+	it('reads topic and dollars pairs', () => {
+		expect([...parseTopicRisk('110:8')!]).toEqual([[110, 8]]);
+		expect([...parseTopicRisk(' 110 : 8, 86:5.5 ')!]).toEqual([
+			[110, 8],
+			[86, 5.5]
+		]);
+		expect(parseTopicRisk('')!.size).toBe(0);
+	});
+
+	it('rejects a broken value', () => {
+		expect(parseTopicRisk('110=8')).toBeNull();
+		expect(parseTopicRisk('shit:8')).toBeNull();
 	});
 });
 
