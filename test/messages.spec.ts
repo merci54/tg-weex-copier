@@ -79,6 +79,21 @@ describe('trade messages', () => {
 		expect(text).toMatch(/Closed\s+0\.01 of 0\.027\s+37%/);
 		expect(text).toMatch(/Part\s+\+\$10\.00\s+\+0\.33R/);
 		expect(text).toContain('▰▰▰▰▰▰▱▱▱▱ 63% still open');
+		expect(text).toMatch(/Price\s+~48700/);
+		expect(
+			partMessage({
+				side: 'LONG',
+				symbol: 'BTCUSDT',
+				closed: 0.01,
+				total: 0.027,
+				left: 0.017,
+				price: 48700,
+				exact: true,
+				partPnl: 10,
+				realized: 10,
+				riskUsd: 30
+			})
+		).toMatch(/Price\s+48700/);
 		expect(text).toContain('🛡 stop moved to breakeven');
 	});
 

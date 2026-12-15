@@ -142,6 +142,7 @@ export interface PartInfo {
 	partPnl: number;
 	realized: number;
 	riskUsd: number;
+	exact?: boolean;
 	note?: string;
 }
 
@@ -155,7 +156,7 @@ export function partMessage(info: PartInfo) {
 				`${info.closed} of ${info.total}`,
 				`${share(info.closed, info.total)}%`
 			],
-			['Price', `~${info.price}`],
+			['Price', info.exact ? info.price : `~${info.price}`],
 			['Part', money(info.partPnl), `${signed(info.partPnl / info.riskUsd)}R`],
 			[
 				'Total',

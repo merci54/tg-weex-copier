@@ -20,6 +20,7 @@ import {
 	roundPrice,
 	splitQty,
 	settleFromFills,
+	lastExit,
 	stepFromPrecision,
 	takeSplit,
 	takesLeft
@@ -372,7 +373,7 @@ export class PositionMonitor
 		);
 	}
 
-	private async settle(position: ActivePosition) {
+	private async settle(position: ActivePosition, closed?: Decimal) {
 		if (!this.exchange.fills) return null;
 		const since = position.createdAt.getTime() - 60_000;
 		for (let attempt = 0; attempt < 2; attempt++) {
@@ -381,9 +382,10 @@ export class PositionMonitor
 				const settled = settleFromFills(
 					position.side,
 					fills,
-					position.qty.toString()
+					position.qty.toString(),
+					closed?.toString()
 				);
-				if (settled) return settled;
+				if (settled) return { ...settled, fills };
 			} catch (error) {
 				this.logger.warn(
 					`${position.symbol}: fills not read: ${(error as Error).message}`
@@ -483,13 +485,26 @@ export class PositionMonitor
 		if (size.gte(remaining)) return;
 
 		const closed = remaining.minus(size);
-		const partPnl = netPnl(position.side, entry, price, closed, fee);
+		const settled = await this.settle(
+			position,
+			new Decimal(position.qty.toString()).minus(size)
+		);
+		const partPrice = settled
+			? lastExit(position.side, settled.fills, closed)
+			: null;
+		const exitPrice = partPrice ? Number(partPrice.toPrecision(8)) : price;
+		const total =
+			settled?.total ??
+			realized.plus(netPnl(position.side, entry, price, closed, fee));
+		const partPnl = total.minus(realized);
 		const data: Prisma.PositionUpdateInput = {
 			remainingQty: size.toString(),
-			pnlUsd: realized.plus(partPnl).toDecimalPlaces(8).toString()
+			pnlUsd: total.toDecimalPlaces(8).toString()
 		};
 		const inProfit =
-			position.side === 'LONG' ? price > Number(entry) : price < Number(entry);
+			position.side === 'LONG'
+				? exitPrice > Number(entry)
+				: exitPrice < Number(entry);
 		let note = '';
 
 		if (position.status === 'OPEN' && inProfit) {
@@ -522,9 +537,10 @@ export class PositionMonitor
 				closed: closed.toNumber(),
 				total: Number(position.qty),
 				left: size.toNumber(),
-				price,
+				price: exitPrice,
+				exact: partPrice !== null,
 				partPnl: partPnl.toNumber(),
-				realized: realized.plus(partPnl).toNumber(),
+				realized: total.toNumber(),
 				riskUsd: Number(position.riskUsd),
 				note
 			})

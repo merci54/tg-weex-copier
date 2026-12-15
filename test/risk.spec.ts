@@ -3,6 +3,7 @@ import {
 	netPnl,
 	roundStop,
 	settleFromFills,
+	lastExit,
 	breakevenPrice,
 	formatQty,
 	chooseLeverage,
@@ -311,6 +312,48 @@ describe('roundStop', () => {
 	it('writes tiny prices without an exponent', () => {
 		expect(roundStop('LONG', '0.00000012', 10).toString()).toBe('0.00000012');
 		expect(new Decimal('0.0000002502').toString()).toBe('0.0000002502');
+	});
+});
+
+describe('settleFromFills on a short with a partial take', () => {
+	const short = (
+		side: string,
+		price: number,
+		qty: number,
+		commission: number,
+		time: number
+	) => ({
+		side,
+		positionSide: 'SHORT',
+		price,
+		qty,
+		commission,
+		time
+	});
+	const open = short('SELL', 0.1213, 4350, 0.29021025, 1);
+	const take = short('BUY', 0.1201, 1740, 0.1149357, 2);
+	const stop = short('BUY', 0.1216, 2610, 0.1745568, 3);
+
+	it('counts the first take with its share of the entry fee', () => {
+		const result = settleFromFills('SHORT', [open, take], 4350, 1740);
+		expect(result!.total.toNumber()).toBeCloseTo(1.85698, 4);
+	});
+
+	it('matches the exchange result after the stop closes the rest', () => {
+		const result = settleFromFills('SHORT', [open, take, stop], 4350);
+		expect(result!.total.toNumber()).toBeCloseTo(0.725297, 5);
+	});
+
+	it('waits while the take is not in the fills yet', () => {
+		expect(settleFromFills('SHORT', [open], 4350, 1740)).toBeNull();
+	});
+
+	it('takes the price of the newest closing part', () => {
+		expect(lastExit('SHORT', [open, take, stop], 2610)!.toNumber()).toBe(
+			0.1216
+		);
+		expect(lastExit('SHORT', [open, take], 1740)!.toNumber()).toBe(0.1201);
+		expect(lastExit('SHORT', [open], 1740)).toBeNull();
 	});
 });
 

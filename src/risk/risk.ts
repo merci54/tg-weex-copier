@@ -210,12 +210,14 @@ export interface FillLike {
 	price: number;
 	qty: number;
 	commission: number;
+	time?: number;
 }
 
 export function settleFromFills(
 	side: 'LONG' | 'SHORT',
 	fills: FillLike[],
-	qty: Num
+	qty: Num,
+	closed: Num = qty
 ) {
 	const openSide = side === 'LONG' ? 'BUY' : 'SELL';
 	const mine = fills.filter(
@@ -223,22 +225,44 @@ export function settleFromFills(
 	);
 	const sum = (list: FillLike[], pick: (fill: FillLike) => Num) =>
 		list.reduce((total, fill) => total.plus(pick(fill)), new Decimal(0));
+	const vwap = (list: FillLike[], size: Decimal) =>
+		sum(list, fill => new Decimal(fill.price).mul(fill.qty)).div(size);
 	const opens = mine.filter(fill => fill.side === openSide);
 	const closes = mine.filter(fill => fill.side !== openSide);
 	const openQty = sum(opens, fill => fill.qty);
 	const closeQty = sum(closes, fill => fill.qty);
+	const near = (a: Decimal, want: Decimal) =>
+		a.minus(want).abs().lte(want.mul(0.01));
 	const want = new Decimal(qty);
-	const close = (a: Decimal) => a.minus(want).abs().lte(want.mul(0.01));
-	if (want.lte(0) || !close(openQty) || !close(closeQty)) return null;
-	const entry = sum(opens, fill => new Decimal(fill.price).mul(fill.qty)).div(
-		openQty
+	const shut = new Decimal(closed);
+	if (want.lte(0) || shut.lte(0)) return null;
+	if (!near(openQty, want) || !near(closeQty, shut)) return null;
+	const entry = vwap(opens, openQty);
+	const exit = vwap(closes, closeQty);
+	const fees = sum(closes, fill => fill.commission).plus(
+		sum(opens, fill => fill.commission).mul(closeQty.div(openQty))
 	);
-	const exit = sum(closes, fill => new Decimal(fill.price).mul(fill.qty)).div(
-		closeQty
-	);
-	const fees = sum(mine, fill => fill.commission);
 	const gross = pnl(side, entry, exit, closeQty);
 	return { entry, exit, total: gross.minus(fees), fees };
+}
+
+export function lastExit(side: 'LONG' | 'SHORT', fills: FillLike[], size: Num) {
+	const openSide = side === 'LONG' ? 'BUY' : 'SELL';
+	const closes = fills
+		.filter(fill => !fill.positionSide || fill.positionSide === side)
+		.filter(fill => fill.side !== openSide)
+		.sort((a, b) => (b.time ?? 0) - (a.time ?? 0));
+	let left = new Decimal(size);
+	let notional = new Decimal(0);
+	let taken = new Decimal(0);
+	for (const fill of closes) {
+		if (left.lte(0)) break;
+		const part = Decimal.min(left, fill.qty);
+		notional = notional.plus(part.mul(fill.price));
+		taken = taken.plus(part);
+		left = left.minus(part);
+	}
+	return taken.gt(0) ? notional.div(taken) : null;
 }
 
 export interface TakeOrder {
