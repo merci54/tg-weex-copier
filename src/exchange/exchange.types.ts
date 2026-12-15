@@ -29,6 +29,16 @@ export interface OrderState {
 	avgPrice: number;
 }
 
+export interface Fill {
+	orderId: string;
+	side: string;
+	positionSide: string;
+	price: number;
+	qty: number;
+	commission: number;
+	time: number;
+}
+
 export interface EntryOrder {
 	symbol: string;
 	side: Side;
@@ -65,6 +75,7 @@ export interface ExchangeClient {
 	cancelProtectOrders(symbol: string, side: Side): Promise<void>;
 	order(symbol: string, orderId: string): Promise<OrderState>;
 	position(symbol: string, side: Side): Promise<ExchangePosition | null>;
+	fills?(symbol: string, since: number): Promise<Fill[]>;
 	closePosition(
 		symbol: string,
 		side: Side,

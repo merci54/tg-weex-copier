@@ -5,6 +5,7 @@ import {
 	EntryOrder,
 	ExchangeClient,
 	ExchangePosition,
+	Fill,
 	OrderState,
 	ProtectOrder,
 	SymbolInfo
@@ -502,6 +503,23 @@ export class WeexClient implements ExchangeClient {
 			executedQty: Number(data.executedQty ?? 0),
 			avgPrice: Number(data.avgPrice ?? 0)
 		};
+	}
+
+	async fills(symbol: string, since: number): Promise<Fill[]> {
+		const data = await this.request<Record<string, unknown>[]>(
+			'GET',
+			'/capi/v3/userTrades',
+			{ query: { symbol, startTime: since, endTime: Date.now(), limit: 100 } }
+		);
+		return (Array.isArray(data) ? data : []).map(row => ({
+			orderId: String(row.orderId ?? ''),
+			side: String(row.side ?? '').toUpperCase(),
+			positionSide: String(row.positionSide ?? '').toUpperCase(),
+			price: Number(row.price ?? 0),
+			qty: Number(row.qty ?? 0),
+			commission: Math.abs(Number(row.commission ?? 0)),
+			time: Number(row.time ?? 0)
+		}));
 	}
 
 	async position(symbol: string, side: Side): Promise<ExchangePosition | null> {

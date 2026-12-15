@@ -204,6 +204,43 @@ export function riskAmount(input: {
 	return input.usd;
 }
 
+export interface FillLike {
+	side: string;
+	positionSide: string;
+	price: number;
+	qty: number;
+	commission: number;
+}
+
+export function settleFromFills(
+	side: 'LONG' | 'SHORT',
+	fills: FillLike[],
+	qty: Num
+) {
+	const openSide = side === 'LONG' ? 'BUY' : 'SELL';
+	const mine = fills.filter(
+		fill => !fill.positionSide || fill.positionSide === side
+	);
+	const sum = (list: FillLike[], pick: (fill: FillLike) => Num) =>
+		list.reduce((total, fill) => total.plus(pick(fill)), new Decimal(0));
+	const opens = mine.filter(fill => fill.side === openSide);
+	const closes = mine.filter(fill => fill.side !== openSide);
+	const openQty = sum(opens, fill => fill.qty);
+	const closeQty = sum(closes, fill => fill.qty);
+	const want = new Decimal(qty);
+	const close = (a: Decimal) => a.minus(want).abs().lte(want.mul(0.01));
+	if (want.lte(0) || !close(openQty) || !close(closeQty)) return null;
+	const entry = sum(opens, fill => new Decimal(fill.price).mul(fill.qty)).div(
+		openQty
+	);
+	const exit = sum(closes, fill => new Decimal(fill.price).mul(fill.qty)).div(
+		closeQty
+	);
+	const fees = sum(mine, fill => fill.commission);
+	const gross = pnl(side, entry, exit, closeQty);
+	return { entry, exit, total: gross.minus(fees), fees };
+}
+
 export interface TakeOrder {
 	id: number;
 	exchangeOrderId: string | null;

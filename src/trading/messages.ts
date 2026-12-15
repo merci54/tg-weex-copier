@@ -177,6 +177,7 @@ export interface CloseInfo {
 	total: number;
 	riskUsd: number;
 	heldMs: number | null;
+	exact?: boolean;
 }
 
 export function closeMessage(info: CloseInfo) {
@@ -186,7 +187,7 @@ export function closeMessage(info: CloseInfo) {
 		table([
 			['Result', money(info.total), `${signed(info.total / info.riskUsd)}R`],
 			['Entry', info.entry],
-			['Exit', `~${info.exit}`],
+			['Exit', info.exact ? info.exit : `~${info.exit}`],
 			...(info.heldMs === null ? [] : [['Held', duration(info.heldMs)]])
 		])
 	].join('\n');

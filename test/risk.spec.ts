@@ -2,6 +2,7 @@ import Decimal from 'decimal.js';
 import {
 	netPnl,
 	roundStop,
+	settleFromFills,
 	breakevenPrice,
 	formatQty,
 	chooseLeverage,
@@ -310,5 +311,81 @@ describe('roundStop', () => {
 	it('writes tiny prices without an exponent', () => {
 		expect(roundStop('LONG', '0.00000012', 10).toString()).toBe('0.00000012');
 		expect(new Decimal('0.0000002502').toString()).toBe('0.0000002502');
+	});
+});
+
+describe('settleFromFills', () => {
+	const fill = (side: string, price: number, qty: number, commission = 0) => ({
+		side,
+		positionSide: 'LONG',
+		price,
+		qty,
+		commission
+	});
+
+	it('counts the real exit and fees of a stopped long', () => {
+		const result = settleFromFills(
+			'LONG',
+			[
+				fill('BUY', 0.011611, 22110, 0.1411),
+				fill('SELL', 0.01116, 12110, 0.0743),
+				fill('SELL', 0.01114, 10000, 0.0613)
+			],
+			22110
+		);
+		expect(result).not.toBeNull();
+		expect(result!.exit.toNumber()).toBeCloseTo(0.011151, 6);
+		expect(result!.fees.toNumber()).toBeCloseTo(0.2767, 4);
+		expect(result!.total.toNumber()).toBeCloseTo(-10.4483, 3);
+	});
+
+	it('counts a short the other way', () => {
+		const result = settleFromFills(
+			'SHORT',
+			[
+				{
+					side: 'SELL',
+					positionSide: 'SHORT',
+					price: 100,
+					qty: 2,
+					commission: 0.1
+				},
+				{
+					side: 'BUY',
+					positionSide: 'SHORT',
+					price: 90,
+					qty: 2,
+					commission: 0.1
+				}
+			],
+			2
+		);
+		expect(result!.total.toNumber()).toBeCloseTo(19.8, 6);
+	});
+
+	it('ignores fills of the other side of a hedge', () => {
+		const result = settleFromFills(
+			'LONG',
+			[
+				fill('BUY', 100, 1),
+				fill('SELL', 110, 1),
+				{
+					side: 'SELL',
+					positionSide: 'SHORT',
+					price: 50,
+					qty: 5,
+					commission: 0
+				}
+			],
+			1
+		);
+		expect(result!.total.toNumber()).toBe(10);
+	});
+
+	it('gives up when fills do not cover the whole position', () => {
+		expect(
+			settleFromFills('LONG', [fill('BUY', 100, 1), fill('SELL', 110, 0.5)], 1)
+		).toBeNull();
+		expect(settleFromFills('LONG', [fill('SELL', 110, 1)], 1)).toBeNull();
 	});
 });

@@ -19,8 +19,10 @@ import {
 	roundStop,
 	roundPrice,
 	splitQty,
+	settleFromFills,
 	stepFromPrecision,
-	takeSplit
+	takeSplit,
+	takesLeft
 } from '../risk/risk';
 import { NotifierService } from '../telegram/notifier.service';
 import { scaleOf, scalePrice } from './symbols';
@@ -260,6 +262,10 @@ export class PositionMonitor
 			}
 		}
 
+		await this.prisma.order.updateMany({
+			where: { positionId: position.id, kind: 'ENTRY' },
+			data: { status: 'FILLED' }
+		});
 		await this.prisma.position.update({
 			where: { id: position.id },
 			data: {
@@ -366,6 +372,61 @@ export class PositionMonitor
 		);
 	}
 
+	private async settle(position: ActivePosition) {
+		if (!this.exchange.fills) return null;
+		const since = position.createdAt.getTime() - 60_000;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				const fills = await this.exchange.fills(position.symbol, since);
+				const settled = settleFromFills(
+					position.side,
+					fills,
+					position.qty.toString()
+				);
+				if (settled) return settled;
+			} catch (error) {
+				this.logger.warn(
+					`${position.symbol}: fills not read: ${(error as Error).message}`
+				);
+				return null;
+			}
+			await new Promise(resolve => setTimeout(resolve, 2000));
+		}
+		return null;
+	}
+
+	private async markTakes(position: ActivePosition, exit: number) {
+		const orders = await this.prisma.order.findMany({
+			where: { positionId: position.id, kind: 'TAKE_PROFIT' },
+			orderBy: { id: 'asc' }
+		});
+		const filled = new Decimal(position.qty.toString()).minus(
+			position.remainingQty.toString()
+		);
+		const takes = takesLeft(
+			orders.map(order => ({
+				id: order.id,
+				exchangeOrderId: order.exchangeOrderId,
+				qty: order.qty.toString(),
+				canceled: order.status === 'CANCELED'
+			})),
+			filled
+		);
+		for (const take of takes) {
+			if (take.canceled) continue;
+			const price = Number(orders[take.index]!.price ?? 0);
+			const reached =
+				price > 0 &&
+				(position.side === 'LONG'
+					? exit >= price * 0.999
+					: exit <= price * 1.001);
+			await this.prisma.order.update({
+				where: { id: take.id },
+				data: { status: take.done || reached ? 'FILLED' : 'CANCELED' }
+			});
+		}
+	}
+
 	private async checkOpen(position: ActivePosition) {
 		if (!position.entryPrice) return;
 		const live = await this.exchange.position(position.symbol, position.side);
@@ -377,9 +438,11 @@ export class PositionMonitor
 		const fee = this.fee(info?.takerFee);
 
 		if (!live || live.size <= 0) {
-			const total = realized.plus(
-				netPnl(position.side, entry, price, remaining, fee)
-			);
+			const settled = await this.settle(position);
+			const total =
+				settled?.total ??
+				realized.plus(netPnl(position.side, entry, price, remaining, fee));
+			const exit = settled ? Number(settled.exit.toPrecision(8)) : price;
 			const resultR = total.div(position.riskUsd.toString());
 			await this.exchange
 				.cancelProtectOrders(position.symbol, position.side)
@@ -398,12 +461,14 @@ export class PositionMonitor
 					closedAt: new Date()
 				}
 			});
+			await this.markTakes(position, exit);
 			await this.notifier.sendHtml(
 				closeMessage({
 					side: position.side,
 					symbol: position.symbol,
 					entry: Number(entry),
-					exit: price,
+					exit,
+					exact: settled !== null,
 					total: total.toNumber(),
 					riskUsd: Number(position.riskUsd),
 					heldMs: position.openedAt

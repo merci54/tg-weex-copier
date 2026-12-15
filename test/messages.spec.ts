@@ -97,6 +97,20 @@ describe('trade messages', () => {
 		expect(text).toMatch(/Held\s+1h 35m/);
 	});
 
+	it('shows the exit without ~ when it comes from real fills', () => {
+		const base = {
+			side: 'LONG',
+			symbol: 'BTCUSDT',
+			entry: 100,
+			exit: 95.5,
+			total: -10,
+			riskUsd: 10,
+			heldMs: null
+		};
+		expect(closeMessage(base)).toMatch(/Exit\s+~95\.5/);
+		expect(closeMessage({ ...base, exact: true })).toMatch(/Exit\s+95\.5/);
+	});
+
 	it('formats durations and bars', () => {
 		expect(duration(5 * 60000)).toBe('5m');
 		expect(duration(26 * 3600000)).toBe('1d 2h');
