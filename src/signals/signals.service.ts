@@ -142,6 +142,7 @@ export class SignalsService {
 					all: false,
 					partial: false,
 					percent: null,
+					ofInitial: false,
 					take: null
 				}
 			};

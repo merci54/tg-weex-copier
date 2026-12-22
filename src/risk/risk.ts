@@ -150,6 +150,16 @@ export function splitQty(qty: Num, percents: number[], step: Num, minQty: Num) {
 	return merged;
 }
 
+export function percentQty(
+	initial: Num,
+	remaining: Num,
+	percent: number,
+	ofInitial: boolean
+) {
+	const base = new Decimal(ofInitial ? initial : remaining);
+	return Decimal.min(base.mul(percent).div(100), remaining);
+}
+
 export function pnl(side: 'LONG' | 'SHORT', entry: Num, exit: Num, qty: Num) {
 	const diff = new Decimal(exit).minus(entry);
 	return (side === 'LONG' ? diff : diff.neg()).mul(qty);

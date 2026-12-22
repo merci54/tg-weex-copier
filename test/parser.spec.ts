@@ -292,6 +292,26 @@ describe('partial fixes', () => {
 		});
 	});
 
+	it.each([
+		'Тут фиксирую еще часть.(30% от изначального)\nНемного провтыкал с тейками, сори',
+		'Фиксирую 30% от первоначальной позиции',
+		'Закрыл 30% от начального объема'
+	])('reads "%s" as a percent of the initial size', text => {
+		expect(parseMessage(text)).toMatchObject({
+			action: 'PARTIAL',
+			percent: 30,
+			ofInitial: true,
+			take: null
+		});
+	});
+
+	it.each(['Закрыл 40%', 'Фиксирую 30% от остатка'])(
+		'reads "%s" as a percent of what is left',
+		text => {
+			expect(parseMessage(text)).toMatchObject({ ofInitial: false });
+		}
+	);
+
 	it('reads which take is fixed', () => {
 		expect(parseMessage('Фиксирую второй тейк по рынку🆗')).toMatchObject({
 			action: 'PARTIAL',

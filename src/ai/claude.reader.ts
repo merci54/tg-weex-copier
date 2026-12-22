@@ -20,6 +20,7 @@ kind "update": the author manages a trade that is already open.
 - PARTIAL: the author closes only part of the trade ("закрыл 40%", "фикс части", "часть фикс") and does not move the stop.
 - partial: true when the post closes part of the trade, also together with BREAKEVEN or MOVE_STOP ("часть фикс и стоп в бу" is BREAKEVEN with partial true).
 - percent: the part closed in percent when written ("фикс 50%" is 50), else null.
+- ofInitial: true when that percent is counted from the initial position size ("30% от изначального"), false when it is counted from what is left or the post does not say.
 - take: which take the author fixes by market when named ("фиксирую второй тейк" is 2), else null.
 - all: true when the update is about every open trade ("по всем позициям").
 - symbol: the coin if the post or the replied-to post names it, else null.
@@ -32,7 +33,7 @@ kind "none" for everything else:
 
 The post may be a reply to an earlier post. Use the earlier post only to understand which trade the reply is about.
 
-Fill every field. Use null for fields that do not apply, [] for no targets, false for all and partial. reason: a few words on why.`;
+Fill every field. Use null for fields that do not apply, [] for no targets, false for all, partial and ofInitial. reason: a few words on why.`;
 
 export class ClaudeReader {
 	private readonly client: Anthropic | null;

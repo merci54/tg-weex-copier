@@ -15,6 +15,7 @@ export const AiOutput = z.object({
 	all: z.boolean(),
 	partial: z.boolean(),
 	percent: z.number().nullable(),
+	ofInitial: z.boolean(),
 	take: z.number().nullable(),
 	reason: z.string()
 });
@@ -73,6 +74,7 @@ export function fromAi(output: AiOutput): ParseResult {
 				output.percent && output.percent > 0 && output.percent < 100
 					? output.percent
 					: null,
+			ofInitial: output.ofInitial,
 			take:
 				output.take && output.take >= 1 && output.take <= 10
 					? Math.round(output.take)
@@ -109,7 +111,11 @@ export function combine(parser: ParseResult, ai: ParseResult | null): Combined {
 		if (ai.kind === 'none') return { result: ai, source: 'ai', conflict: null };
 		if (ai.kind === 'update' && ai.action === parser.action) {
 			return {
-				result: { ...ai, price: ai.price ?? parser.price },
+				result: {
+					...ai,
+					price: ai.price ?? parser.price,
+					ofInitial: ai.ofInitial || parser.ofInitial
+				},
 				source: 'both',
 				conflict: null
 			};

@@ -43,8 +43,10 @@ const PART_FIX =
 const CANCEL_LIMIT =
 	/(?<![А-ЯЁ])(?:ОТМЕН|СНИМА|СНЯЛ|УБИРА|УБРАЛ)[А-ЯЁ]*\s+ЛИМИТ|(?<![А-ЯЁ])ЛИМИТ[А-ЯЁ]*\s+(?:ОТМЕН|СНИМА|СНЯЛ|УБИРА|УБРАЛ)/u;
 const PERCENT = /(\d{1,2})\s*%/u;
+const OF_INITIAL =
+	/(?<![А-ЯЁ])ОТ\s+(?:ИЗНАЧАЛЬН|ПЕРВОНАЧАЛЬН|НАЧАЛЬН|ИСХОДН)/u;
 const TAKE_ORDINALS: [RegExp, number][] = [
-	[/(?<![А-ЯЁ])ПЕРВ/u, 1],
+	[/(?<![А-ЯЁ])ПЕРВ(?!ОНАЧАЛ)/u, 1],
 	[/(?<![А-ЯЁ])ВТОР/u, 2],
 	[/(?<![А-ЯЁ])ТРЕТ(?!Ь(?![А-ЯЁ])|ЬЮ\s+ЧАСТ)/u, 3],
 	[/(?<![А-ЯЁ])ЧЕТВ[ЕЁ]РТ/u, 4]
@@ -369,6 +371,7 @@ function parseUpdate(text: string): ParseResult | null {
 		all: ALL_POSITIONS.test(text),
 		partial,
 		percent,
+		ofInitial: percent !== null && OF_INITIAL.test(text),
 		take
 	};
 }

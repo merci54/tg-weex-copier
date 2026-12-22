@@ -20,6 +20,7 @@ export interface ParsedUpdate {
 	all: boolean;
 	partial: boolean;
 	percent: number | null;
+	ofInitial: boolean;
 	take: number | null;
 }
 

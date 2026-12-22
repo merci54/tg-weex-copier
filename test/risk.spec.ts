@@ -16,6 +16,7 @@ import {
 	stepFromPrecision,
 	riskAmount,
 	parseTopicRisk,
+	percentQty,
 	takesLeft,
 	takeSplit
 } from '../src/risk/risk';
@@ -452,5 +453,19 @@ describe('settleFromFills', () => {
 			settleFromFills('LONG', [fill('BUY', 100, 1), fill('SELL', 110, 0.5)], 1)
 		).toBeNull();
 		expect(settleFromFills('LONG', [fill('SELL', 110, 1)], 1)).toBeNull();
+	});
+});
+
+describe('percentQty', () => {
+	it('takes the percent from what is left by default', () => {
+		expect(percentQty(152.9, 91.8, 30, false).toNumber()).toBe(27.54);
+	});
+
+	it('takes the percent from the initial size when the author says so', () => {
+		expect(percentQty(152.9, 91.8, 30, true).toNumber()).toBe(45.87);
+	});
+
+	it('never closes more than is left', () => {
+		expect(percentQty(100, 20, 30, true).toNumber()).toBe(20);
 	});
 });

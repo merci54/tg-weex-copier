@@ -22,6 +22,7 @@ const empty: AiOutput = {
 	all: false,
 	partial: false,
 	percent: null,
+	ofInitial: false,
 	take: null,
 	reason: 'chatter'
 };
@@ -79,6 +80,7 @@ describe('fromAi', () => {
 			all: false,
 			partial: false,
 			percent: null,
+			ofInitial: false,
 			take: null
 		});
 	});
@@ -138,6 +140,7 @@ describe('combine', () => {
 			all: false,
 			partial: false,
 			percent: null,
+			ofInitial: false,
 			take: null
 		};
 		const combined = combine({ kind: 'none', reason: 'no' }, close);
@@ -154,6 +157,7 @@ describe('combine', () => {
 			all: true,
 			partial: true,
 			percent: 50,
+			ofInitial: false,
 			take: null
 		};
 		const combined = combine({ kind: 'none', reason: 'no' }, partial);
@@ -170,6 +174,7 @@ describe('combine', () => {
 			all: false,
 			partial: false,
 			percent: null,
+			ofInitial: false,
 			take: null
 		};
 		expect(combine({ kind: 'none', reason: 'no' }, breakeven)).toEqual({
@@ -188,11 +193,28 @@ describe('combine', () => {
 			all: false,
 			partial: false,
 			percent: null,
+			ofInitial: false,
 			take: null
 		};
 		const combined = combine(update, { kind: 'none', reason: 'AI: story' });
 		expect(combined.result.kind).toBe('none');
 		expect(combined.conflict).toBeNull();
+	});
+
+	it('keeps "of the initial size" when only the parser saw it', () => {
+		const part: ParseResult = {
+			kind: 'update',
+			action: 'PARTIAL',
+			symbol: null,
+			price: null,
+			all: false,
+			partial: true,
+			percent: 30,
+			ofInitial: true,
+			take: null
+		};
+		expect(combine(part, { ...part, ofInitial: false }).result).toEqual(part);
+		expect(combine({ ...part, ofInitial: false }, part).result).toEqual(part);
 	});
 
 	it('skips an update when actions differ', () => {
@@ -204,6 +226,7 @@ describe('combine', () => {
 			all: false,
 			partial: false,
 			percent: null,
+			ofInitial: false,
 			take: null
 		};
 		const combined = combine(close, { ...close, action: 'BREAKEVEN' });

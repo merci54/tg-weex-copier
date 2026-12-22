@@ -21,6 +21,7 @@ import {
 	netPnl,
 	roundStop,
 	riskAmount,
+	percentQty,
 	roundDown,
 	takesLeft,
 	positionSize,
@@ -374,7 +375,12 @@ export class TradingService {
 		for (const position of positions) {
 			try {
 				if (update.partial && update.action !== 'CLOSE') {
-					await this.closePart(position.id, update.percent, update.take);
+					await this.closePart(
+						position.id,
+						update.percent,
+						update.take,
+						update.ofInitial
+					);
 				}
 				if (update.action === 'CANCEL_ENTRY') {
 					if (position.status === 'PENDING') {
@@ -477,7 +483,8 @@ export class TradingService {
 	async closePart(
 		positionId: number,
 		percent: number | null,
-		take: number | null
+		take: number | null,
+		ofInitial = false
 	) {
 		const position = await this.prisma.position.findUniqueOrThrow({
 			where: { id: positionId },
@@ -516,7 +523,7 @@ export class TradingService {
 			return;
 		}
 		const wanted = percent
-			? remaining.mul(percent).div(100)
+			? percentQty(position.qty.toString(), remaining, percent, ofInitial)
 			: target && !target.canceled
 				? new Decimal(target.qty)
 				: remaining.mul(0.4);
@@ -572,7 +579,7 @@ export class TradingService {
 			}
 		});
 		await this.notifier.send(
-			`✂️ ${position.symbol}: author fixed ${percent ? `${percent}%` : take ? `take ${take}` : 'a part'}, closing ${qty.toString()} of ${remaining.toString()} by market`
+			`✂️ ${position.symbol}: author fixed ${percent ? `${percent}%${ofInitial ? ' of the initial size' : ''}` : take ? `take ${take}` : 'a part'}, closing ${qty.toString()} of ${remaining.toString()} by market`
 		);
 	}
 
