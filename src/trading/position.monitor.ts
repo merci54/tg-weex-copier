@@ -409,6 +409,7 @@ export class PositionMonitor
 			orders.map(order => ({
 				id: order.id,
 				exchangeOrderId: order.exchangeOrderId,
+				price: order.price?.toString() ?? null,
 				qty: order.qty.toString(),
 				canceled: order.status === 'CANCELED'
 			})),
@@ -416,7 +417,7 @@ export class PositionMonitor
 		);
 		for (const take of takes) {
 			if (take.canceled) continue;
-			const price = Number(orders[take.index]!.price ?? 0);
+			const price = Number(take.price ?? 0);
 			const reached =
 				price > 0 &&
 				(position.side === 'LONG'

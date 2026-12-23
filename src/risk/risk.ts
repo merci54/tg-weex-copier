@@ -292,16 +292,50 @@ export function lastExit(side: 'LONG' | 'SHORT', fills: FillLike[], size: Num) {
 export interface TakeOrder {
 	id: number;
 	exchangeOrderId: string | null;
+	price: Num | null;
 	qty: Num;
 	canceled: boolean;
 }
 
 export function takesLeft(orders: TakeOrder[], filled: Num) {
+	const prices: string[] = [];
+	const numbered = orders.map(order => {
+		const price = new Decimal(order.price ?? 0).toString();
+		if (!prices.includes(price)) prices.push(price);
+		return { ...order, index: prices.indexOf(price) };
+	});
+	numbered.sort((a, b) => a.index - b.index || a.id - b.id);
 	let covered = new Decimal(filled);
-	return orders.map((order, index) => {
+	return numbered.map(order => {
 		const qty = new Decimal(order.qty);
 		const done = !order.canceled && covered.gte(qty.mul(0.99));
 		covered = Decimal.max(covered.minus(qty), 0);
-		return { ...order, index, done };
+		return { ...order, done };
 	});
+}
+
+export type Take = ReturnType<typeof takesLeft>[number];
+
+export function cutTakes(
+	takes: Take[],
+	firstId: number | null,
+	rest: Num,
+	minQty: Num
+) {
+	const open = takes.filter(take => !take.done && !take.canceled);
+	const ordered = [
+		...open.filter(take => take.id === firstId),
+		...open.filter(take => take.id !== firstId)
+	];
+	let excess = open
+		.reduce((sum, take) => sum.plus(take.qty), new Decimal(0))
+		.minus(rest);
+	const cuts: (Take & { left: Decimal })[] = [];
+	for (const take of ordered) {
+		if (excess.lte(0)) break;
+		const left = Decimal.max(new Decimal(take.qty).minus(excess), 0);
+		excess = excess.minus(take.qty);
+		cuts.push({ ...take, left: left.lt(minQty) ? new Decimal(0) : left });
+	}
+	return cuts;
 }

@@ -9,7 +9,11 @@ import {
 	type SignalParsedEvent,
 	type UpdateParsedEvent
 } from '../common/events';
-import { EXCHANGE, type ExchangeClient } from '../exchange/exchange.types';
+import {
+	EXCHANGE,
+	type ExchangeClient,
+	type SymbolInfo
+} from '../exchange/exchange.types';
 import { Prisma } from '../generated/prisma/client';
 import type { Side } from '../parser/signal.types';
 import { validateSignal } from '../parser/signal.validator';
@@ -18,6 +22,7 @@ import {
 	breakevenPrice,
 	formatQty,
 	chooseLeverage,
+	cutTakes,
 	netPnl,
 	roundStop,
 	riskAmount,
@@ -26,7 +31,8 @@ import {
 	takesLeft,
 	positionSize,
 	roundPrice,
-	stepFromPrecision
+	stepFromPrecision,
+	type Take
 } from '../risk/risk';
 import { SettingsService } from '../signals/settings.service';
 import { NotifierService } from '../telegram/notifier.service';
@@ -506,16 +512,19 @@ export class TradingService {
 			position.orders.map(order => ({
 				id: order.id,
 				exchangeOrderId: order.exchangeOrderId,
+				price: order.price?.toString() ?? null,
 				qty: order.qty.toString(),
 				canceled: order.status === 'CANCELED'
 			})),
 			filled
 		);
 		const open = takes.find(item => !item.done && !item.canceled);
+		const named = takes.filter(item => item.index === (take ?? 0) - 1);
 		const target =
-			take !== null
-				? (takes.find(item => item.index === take - 1) ?? open)
-				: open;
+			named.find(item => !item.done && !item.canceled) ??
+			named.find(item => item.done) ??
+			named[0] ??
+			open;
 		if (take !== null && percent === null && (!target || target.done)) {
 			await this.notifier.send(
 				`ℹ️ ${position.symbol}: author fixed take ${take}, it is already done`
@@ -545,29 +554,51 @@ export class TradingService {
 		if (qty.gte(remaining)) qty = remaining;
 		if (qty.gt(size)) qty = size;
 
-		if (target && !target.done && !target.canceled) {
-			if (target.exchangeOrderId) {
+		const cuts: ReturnType<typeof cutTakes> = [];
+		for (const cut of cutTakes(
+			takes,
+			target?.id ?? null,
+			remaining.minus(qty),
+			info.minQty
+		)) {
+			if (cut.exchangeOrderId) {
 				try {
-					await this.exchange.cancelAlgo(target.exchangeOrderId);
+					await this.exchange.cancelAlgo(cut.exchangeOrderId);
 				} catch (error) {
+					const reason = `take ${cut.index + 1} could not be cancelled (${(error as Error).message})`;
+					if (cuts.length === 0) {
+						await this.notifier.send(
+							`ℹ️ ${position.symbol}: ${reason}, most likely it already filled, nothing closed`
+						);
+						return;
+					}
 					await this.notifier.send(
-						`ℹ️ ${position.symbol}: take ${target.index + 1} could not be cancelled (${(error as Error).message}), most likely it already filled, nothing closed`
+						`⚠️ ${position.symbol}: ${reason}, it stays as it was`
 					);
-					return;
+					continue;
 				}
 			}
 			await this.prisma.order.update({
-				where: { id: target.id },
+				where: { id: cut.id },
 				data: { status: 'CANCELED' }
 			});
+			cuts.push(cut);
 		}
 		const fixClientId = clientId(position.id, 'f');
-		const orderId = await this.exchange.closePosition(
-			position.symbol,
-			position.side,
-			formatQty(qty, info.quantityPrecision),
-			fixClientId
-		);
+		let orderId: string;
+		try {
+			orderId = await this.exchange.closePosition(
+				position.symbol,
+				position.side,
+				formatQty(qty, info.quantityPrecision),
+				fixClientId
+			);
+		} catch (error) {
+			for (const cut of cuts) {
+				await this.placeTakeAgain(position, cut, new Decimal(cut.qty), info);
+			}
+			throw error;
+		}
 		await this.prisma.order.create({
 			data: {
 				positionId,
@@ -580,6 +611,55 @@ export class TradingService {
 		});
 		await this.notifier.send(
 			`✂️ ${position.symbol}: author fixed ${percent ? `${percent}%${ofInitial ? ' of the initial size' : ''}` : take ? `take ${take}` : 'a part'}, closing ${qty.toString()} of ${remaining.toString()} by market`
+		);
+		for (const cut of cuts) {
+			if (cut.left.gt(0)) {
+				await this.placeTakeAgain(position, cut, cut.left, info);
+			}
+		}
+	}
+
+	private async placeTakeAgain(
+		position: { id: number; symbol: string; side: Side },
+		take: Take,
+		qty: Decimal,
+		info: SymbolInfo
+	) {
+		const price = new Decimal(take.price ?? 0);
+		const takeClientId = clientId(position.id, `t${take.index + 1}`);
+		let orderId: string;
+		try {
+			orderId = await this.exchange.placeTakeProfit({
+				symbol: position.symbol,
+				side: position.side,
+				triggerPrice: roundPrice(price, info.pricePrecision).toString(),
+				qty: formatQty(qty, info.quantityPrecision),
+				clientOrderId: takeClientId
+			});
+		} catch (error) {
+			await this.notifier.send(
+				`🚨 ${position.symbol}: ${qty.toString()} left without a take at ${price.toString()} (${(error as Error).message}), place it on WEEX by hand`
+			);
+			return;
+		}
+		// The cancelled row keeps only the closed part, takesLeft counts by it
+		await this.prisma.order.update({
+			where: { id: take.id },
+			data: { qty: new Decimal(take.qty).minus(qty).toString() }
+		});
+		await this.prisma.order.create({
+			data: {
+				positionId: position.id,
+				kind: 'TAKE_PROFIT',
+				exchangeOrderId: orderId,
+				clientOrderId: takeClientId,
+				price: price.toString(),
+				qty: qty.toString(),
+				status: 'NEW'
+			}
+		});
+		await this.notifier.send(
+			`🎯 ${position.symbol}: take ${take.index + 1} is now ${qty.toString()} at ${price.toString()}`
 		);
 	}
 

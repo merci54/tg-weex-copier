@@ -18,6 +18,7 @@ import {
 	parseTopicRisk,
 	percentQty,
 	takesLeft,
+	cutTakes,
 	takeSplit
 } from '../src/risk/risk';
 
@@ -275,9 +276,9 @@ describe('parseTopicRisk', () => {
 
 describe('takesLeft', () => {
 	const orders = [
-		{ id: 1, exchangeOrderId: 'a', qty: 40, canceled: false },
-		{ id: 2, exchangeOrderId: 'b', qty: 30, canceled: false },
-		{ id: 3, exchangeOrderId: 'c', qty: 30, canceled: false }
+		{ id: 1, exchangeOrderId: 'a', price: 110, qty: 40, canceled: false },
+		{ id: 2, exchangeOrderId: 'b', price: 120, qty: 30, canceled: false },
+		{ id: 3, exchangeOrderId: 'c', price: 130, qty: 30, canceled: false }
 	];
 
 	it('marks nothing done before any fill', () => {
@@ -310,6 +311,67 @@ describe('takesLeft', () => {
 			70
 		);
 		expect(list.map(item => item.done)).toEqual([false, true, false]);
+	});
+
+	it('keeps take numbers when a take was cut and placed again', () => {
+		const list = takesLeft(
+			[
+				orders[0]!,
+				{ ...orders[1]!, qty: 25, canceled: true },
+				orders[2]!,
+				{ id: 4, exchangeOrderId: 'd', price: 120, qty: 5, canceled: false }
+			],
+			65
+		);
+		expect(list.map(item => [item.id, item.index, item.done])).toEqual([
+			[1, 0, true],
+			[2, 1, false],
+			[4, 1, false],
+			[3, 2, false]
+		]);
+	});
+});
+
+describe('cutTakes', () => {
+	const open = takesLeft(
+		[
+			{ id: 1, exchangeOrderId: 'a', price: 110, qty: 40, canceled: false },
+			{ id: 2, exchangeOrderId: 'b', price: 120, qty: 30, canceled: false },
+			{ id: 3, exchangeOrderId: 'c', price: 130, qty: 30, canceled: false }
+		],
+		40
+	);
+	const cuts = (rest: number, target: number | null = 2, minQty = 0.1) =>
+		cutTakes(open, target, rest, minQty).map(cut => [
+			cut.id,
+			cut.left.toNumber()
+		]);
+
+	it('leaves the rest of a take that was closed only in part', () => {
+		expect(cuts(42)).toEqual([[2, 12]]);
+	});
+
+	it('drops a take that was closed in full', () => {
+		expect(cuts(30)).toEqual([[2, 0]]);
+	});
+
+	it('cuts the next take when more than one was closed', () => {
+		expect(cuts(20)).toEqual([
+			[2, 0],
+			[3, 20]
+		]);
+	});
+
+	it('cuts the take the author named first', () => {
+		expect(cuts(50, 3)).toEqual([[3, 20]]);
+	});
+
+	it('leaves takes alone when coins without a take cover the close', () => {
+		expect(cuts(60)).toEqual([]);
+	});
+
+	it('drops a rest below the exchange minimum', () => {
+		expect(cuts(30.05)).toEqual([[2, 0]]);
 	});
 });
 

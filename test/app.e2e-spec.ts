@@ -253,6 +253,81 @@ describe('App (e2e)', () => {
 		expect(Number(position.stopPrice)).toBeGreaterThan(2001);
 	});
 
+	it('keeps a take on the rest when the author fixes less than the take', async () => {
+		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
+		const events = app.get(EventEmitter2);
+		const monitor = app.get(PositionMonitor);
+		const send = (
+			messageId: bigint,
+			replyToId: bigint | null,
+			text: string
+		) =>
+			events.emitAsync(MESSAGE_RECEIVED, {
+				channelId: channel.id,
+				messageId,
+				replyToId,
+				topic: null,
+				text,
+				postedAt: new Date(),
+				edited: false
+			});
+		price = 2000;
+		await send(
+			30n,
+			null,
+			'#AVAX LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080, 2120'
+		);
+		await monitor.tick();
+		const read = async () => {
+			const signal = await prisma.signal.findFirstOrThrow({
+				where: { channelId: channel.id, messageId: 30n },
+				include: {
+					position: {
+						include: {
+							orders: {
+								where: { kind: 'TAKE_PROFIT' },
+								orderBy: { id: 'asc' }
+							}
+						}
+					}
+				}
+			});
+			return signal.position!;
+		};
+		const before = await read();
+		const total = Number(before.qty);
+
+		price = 2010;
+		await send(31n, 30n, 'Фиксирую 25% от изначального');
+		await monitor.tick();
+		const cut = await read();
+		expect(Number(cut.remainingQty)).toBeCloseTo(total * 0.75, 2);
+		const open = cut.orders.filter(order => order.status === 'NEW');
+		expect(open.map(order => Number(order.price)).sort()).toEqual([
+			2040, 2080, 2120
+		]);
+		expect(
+			open.reduce((sum, order) => sum + Number(order.qty), 0)
+		).toBeCloseTo(Number(cut.remainingQty), 6);
+
+		price = 2040;
+		await monitor.tick();
+		expect(Number((await read()).remainingQty)).toBeCloseTo(total * 0.6, 2);
+
+		price = 2120;
+		await monitor.tick();
+		const closed = await read();
+		expect(closed.status).toBe('CLOSED');
+		expect(
+			closed.orders.map(order => [Number(order.price), order.status])
+		).toEqual([
+			[2040, 'CANCELED'],
+			[2080, 'FILLED'],
+			[2120, 'FILLED'],
+			[2040, 'FILLED']
+		]);
+	});
+
 	it('applies a command for all positions only inside its topic', async () => {
 		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
 		const events = app.get(EventEmitter2);
