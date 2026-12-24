@@ -25,7 +25,7 @@ import {
 } from '../exchange/exchange.types';
 import { isRefused } from '../exchange/weex.client';
 import type { Prisma, SignalStatus } from '../generated/prisma/client';
-import type { ParsedUpdate, Side } from '../parser/signal.types';
+import type { ParsedSignal, ParsedUpdate, Side } from '../parser/signal.types';
 import { splitTargets, validateSignal } from '../parser/signal.validator';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -42,7 +42,9 @@ import {
 	roundDown,
 	positionSize,
 	roundPrice,
-	stepFromPrecision
+	splitQty,
+	stepFromPrecision,
+	takeSplit
 } from '../risk/risk';
 import { SettingsService } from '../signals/settings.service';
 import { money } from '../telegram/bot.format';
@@ -276,10 +278,11 @@ export class TradingService {
 			market: useMarket,
 			entry,
 			stop: signal.stop,
+			atStop: -size.lossAtStop.toNumber(),
 			qty,
 			riskUsd,
 			margin: leverage.margin.toNumber(),
-			targets: signal.targets,
+			takes: await this.takesOf(signalId, signal, entry, size.qty, fee, info),
 			note:
 				[
 					raw.ignored &&
@@ -374,6 +377,31 @@ export class TradingService {
 
 		await this.mark(signalId, 'OPENED');
 		await this.notifier.sendHtml(openMessage(card));
+	}
+
+	/** The takes the bot will place after the fill, for the message only */
+	private async takesOf(
+		signalId: number,
+		{ side, targets }: ParsedSignal,
+		entry: number,
+		qty: Decimal,
+		fee: number,
+		info: SymbolInfo
+	) {
+		const saved = await this.prisma.signal
+			.findUnique({ where: { id: signalId }, include: { channel: true } })
+			.catch(() => null);
+		const percents = takeSplit(
+			targets.length,
+			saved?.channel.takeSplit as number[] | null | undefined
+		);
+		const step = stepFromPrecision(info.quantityPrecision);
+		const parts = splitQty(qty, percents, step, info.minQty);
+		return targets.flatMap((price, index) => {
+			const part = parts[index];
+			if (!part || part.lte(0)) return [];
+			return [{ price, usd: netPnl(side, entry, price, part, fee).toNumber() }];
+		});
 	}
 
 	/** Stops and takes an earlier trade of the bot left on this coin */

@@ -1,15 +1,12 @@
 import { paperMark } from '../src/telegram/notifier.service';
 import {
-	bar,
 	closeMessage,
 	duration,
 	esc,
 	fillMessage,
 	openMessage,
 	partMessage,
-	rr,
-	startMessage,
-	table
+	startMessage
 } from '../src/trading/messages';
 
 describe('startMessage', () => {
@@ -95,134 +92,232 @@ describe('startMessage', () => {
 	});
 });
 
+/** Without tags, the spaces that keep the columns become normal ones */
+const seen = (html: string) =>
+	html
+		.replace(/<[^>]+>/g, '')
+		.replace(/\u00a0/g, ' ')
+		.split('\n');
+
+const BTC = { side: 'LONG', symbol: 'BTCUSDT', riskUsd: 15 };
+
 describe('trade messages', () => {
-	it('counts R:R to a target', () => {
-		expect(rr(100, 95, 110)).toBe(2);
-		expect(rr(100, 105, 90)).toBe(2);
-	});
-
-	it('aligns table columns inside a pre block', () => {
-		expect(
-			table([
-				['Stop', 46700, '-2.10%'],
-				['TP1', 48700, '1.0R']
-			])
-		).toBe('<pre>Stop  46700  -2.10%\nTP1   48700  1.0R</pre>');
-	});
-
 	it('escapes html', () => {
 		expect(esc('a < b & c')).toBe('a &lt; b &amp; c');
 	});
 
-	it('shows R:R for every target on open', () => {
-		const text = openMessage({
-			side: 'LONG',
-			symbol: 'BTCUSDT',
-			leverage: 5,
-			market: true,
-			entry: 47700,
-			stop: 46700,
-			qty: '0.027',
-			riskUsd: 30,
-			margin: 257.58,
-			targets: [48700, 49700, 50700]
-		});
-		expect(text).toContain('<b>OPEN · LONG BTCUSDT</b>  x5');
-		expect(text).toMatch(/Stop\s+46700\s+-2\.10%/);
-		expect(text).toMatch(/Size\s+0\.027\s+≈ \$1,287\.90/);
-		expect(text).toMatch(/TP3\s+50700\s+3\.0R/);
+	const open = {
+		...BTC,
+		leverage: 16,
+		market: false,
+		entry: 48958.3,
+		stop: 48100,
+		atStop: -14.88,
+		qty: '0.0159',
+		margin: 48.66,
+		takes: [
+			{ price: 49600, usd: 4.446 },
+			{ price: 51100, usd: 16.492 }
+		]
+	};
+
+	it('shows a waiting limit as a ladder of prices', () => {
+		expect(seen(openMessage(open))).toEqual([
+			'⏳ LONG BTC · x16 · waits for the entry',
+			'',
+			'🎯 51 100    +$16.49',
+			'🎯 49 600    +$4.45',
+			'🔵 48 958.3  entry',
+			'🛑 48 100    −$14.88',
+			'',
+			'Both targets +$20.94 · 1.4R',
+			'Size 0.0159 · margin $48.66 · risk $15.00'
+		]);
 	});
 
-	it('shows R:R and size of placed takes on fill', () => {
+	it.each([
+		['LONG', 'Buying'],
+		['SHORT', 'Selling']
+	])('is short while a %s market order is on its way', (side, word) => {
+		expect(
+			seen(openMessage({ ...open, side, market: true, note: 'a < b' }))
+		).toEqual([
+			`⏳ ${side} BTC · x16`,
+			`${word} at market, about 48 958.3`,
+			'Size 0.0159 · margin $48.66 · risk $15.00',
+			'⚠️ a &lt; b'
+		]);
+	});
+
+	it('gives prices to copy when the coin is opened by hand', () => {
+		const text = openMessage({ ...open, market: true, manual: true });
+		expect(text).toContain('✋ <b>LONG BTC</b> · x16 · open it by hand');
+		expect(text).toContain('<code>48958.3</code>');
+		expect(text).toMatch(/<code>51100<\/code>/);
+		expect(text).toContain('does not allow this coin over the API');
+	});
+
+	it('puts the stop of a short on top', () => {
 		const text = fillMessage({
 			side: 'SHORT',
-			symbol: 'ETHUSDT',
-			entry: 2000,
-			qty: '0.6',
-			stop: 2050,
+			symbol: '1000PEPEUSDT',
+			leverage: 3,
+			riskUsd: 32,
+			entry: 0.002,
+			stop: 0.00205,
 			atStop: -31.94,
-			takes: [{ qty: '0.3', price: 1900 }]
+			takes: [{ price: 0.0019, usd: 64 }]
 		});
-		expect(text).toMatch(/Stop\s+2050\s+\+2\.50%\s+−\$31\.94/);
-		expect(text).toMatch(/TP1\s+1900\s+2\.0R\s+0\.3/);
+		expect(seen(text)).toEqual([
+			'🟢 SHORT 1000PEPE · x3',
+			'',
+			'🛑 0.00205  −$31.94',
+			'🔵 0.002    entry',
+			'🎯 0.0019   +$64.00',
+			'',
+			'At the target +$64.00 · 2R'
+		]);
 	});
 
-	it('says how much of the position was closed and what is left', () => {
-		const text = partMessage({
-			side: 'LONG',
-			symbol: 'BTCUSDT',
-			closed: 0.01,
-			total: 0.027,
-			left: 0.017,
-			price: 48700,
-			partPnl: 10,
-			realized: 10,
-			riskUsd: 30,
-			note: 'stop moved to breakeven 47788.7'
+	it('writes a tiny price without an exponent', () => {
+		const text = fillMessage({
+			...BTC,
+			leverage: 1,
+			entry: 0.00000012,
+			stop: 0.0000001,
+			atStop: -1,
+			takes: []
 		});
-		expect(text).toContain('PARTIAL · LONG BTCUSDT');
-		expect(text).toMatch(/Closed\s+0\.01 of 0\.027\s+37%/);
-		expect(text).toMatch(/Part\s+\+\$10\.00\s+\+0\.33R/);
-		expect(text).toContain('▰▰▰▰▰▰▱▱▱▱ 63% still open');
-		expect(text).toMatch(/Price\s+~48700/);
-		expect(
+		expect(text).toContain('0.00000012');
+		expect(text).toContain('⚠️ no takes placed');
+	});
+
+	const part = {
+		...BTC,
+		entry: 48958.3,
+		closed: 0.0079,
+		total: 0.0159,
+		price: 49662.3,
+		exact: true,
+		partUsd: 4.938,
+		realized: 4.938,
+		earlier: [],
+		stop: 49036.6,
+		stopUsd: -0.001,
+		takes: [{ price: 51100, usd: 16.492 }]
+	};
+
+	it('shows what was sold and what still waits', () => {
+		expect(seen(partMessage(part))).toEqual([
+			'🎯 LONG BTC · +$4.94',
+			'',
+			'🎯 51 100    +$16.49',
+			'✅ 49 662.3  sold half',
+			'🛡 49 036.6  stop, breakeven',
+			'🔵 48 958.3  entry',
+			'',
+			'Already earned 0.33R after fees'
+		]);
+	});
+
+	it('sums up a second part with the first', () => {
+		const lines = seen(
 			partMessage({
-				side: 'LONG',
-				symbol: 'BTCUSDT',
-				closed: 0.01,
-				total: 0.027,
-				left: 0.017,
-				price: 48700,
-				exact: true,
-				partPnl: 10,
-				realized: 10,
-				riskUsd: 30
+				...part,
+				closed: 0.004,
+				price: 50000,
+				exact: false,
+				partUsd: 3,
+				realized: 7.938,
+				earlier: [{ price: 49662.3, usd: 4.938 }],
+				note: 'could not move the stop'
 			})
-		).toMatch(/Price\s+48700/);
-		expect(text).toContain('🛡 stop moved to breakeven');
-	});
-
-	it('marks the whole position as closed', () => {
-		const text = closeMessage({
-			side: 'LONG',
-			symbol: 'BTCUSDT',
-			entry: 47712.4,
-			exit: 46700,
-			total: -30,
-			riskUsd: 30,
-			heldMs: 95 * 60000,
-			exact: true
-		});
-		expect(text).toContain('🩸 <b>CLOSED · LONG BTCUSDT</b>  whole position');
-		expect(text).toMatch(/Result\s+−\$30\.00\s+-1\.00R/);
-		expect(text).toMatch(/Held\s+1h 35m/);
-	});
-
-	it('shows the exit without ~ when it comes from real fills', () => {
-		const base = {
-			side: 'LONG',
-			symbol: 'BTCUSDT',
-			entry: 100,
-			exit: 95.5,
-			total: -10,
-			riskUsd: 10,
-			heldMs: null
-		};
-		expect(closeMessage(base)).toMatch(/Exit\s+~95\.5/);
-		expect(closeMessage(base)).toMatch(/Result\s+~−\$10\.00/);
-		const exact = closeMessage({ ...base, exact: true });
-		expect(exact).toMatch(/Exit\s+95\.5/);
-		expect(exact).toMatch(/Result\s+−\$10\.00/);
-		expect(exact).not.toContain('average');
-		expect(closeMessage({ ...base, exact: true, parts: 3 })).toMatch(
-			/Exit\s+95\.5\s+average/
 		);
+		expect(lines[0]).toBe('🎯 LONG BTC · +$3.00');
+		expect(lines).toContain('✅ ~50 000   sold 25%');
+		expect(lines).toContain('✅ 49 662.3  +$4.94');
+		expect(lines.slice(-2)).toEqual([
+			'Already earned +$7.94 · 0.53R after fees',
+			'🛡 could not move the stop'
+		]);
 	});
 
-	it('formats durations and bars', () => {
+	it('shows a part closed at a loss and the stop that still costs money', () => {
+		const lines = seen(
+			partMessage({
+				...part,
+				side: 'SHORT',
+				partUsd: -3,
+				realized: -3,
+				stop: 49900,
+				stopUsd: -8
+			})
+		);
+		expect(lines[0]).toBe('🔻 SHORT BTC · −$3.00');
+		expect(lines).toContain('🔻 49 662.3  closed half');
+		expect(lines).toContain('🛑 49 900    stop, −$8.00');
+		expect(lines.at(-1)).toBe('So far −0.2R after fees');
+	});
+
+	const close = {
+		...BTC,
+		entry: 48958.3,
+		sales: [
+			{ price: 49662.3, usd: 4.938 },
+			{ price: 51100, usd: 16.492 }
+		],
+		total: 21.43,
+		heldMs: 192 * 60000,
+		exact: true
+	};
+
+	it('shows every sale and the result at the end', () => {
+		expect(seen(closeMessage(close))).toEqual([
+			'💰 LONG BTC · +$21.43',
+			'',
+			'✅ 51 100    +$16.49',
+			'✅ 49 662.3  +$4.94',
+			'🔵 48 958.3  entry',
+			'',
+			'Result 1.43R after fees · 3h 12m'
+		]);
+	});
+
+	it('tells a stop at a loss from one at breakeven', () => {
+		const lost = seen(
+			closeMessage({
+				...close,
+				sales: [{ price: 48100, usd: -14.88 }],
+				total: -14.88,
+				heldMs: null
+			})
+		);
+		expect(lost[0]).toBe('🩸 LONG BTC · −$14.88');
+		expect(lost).toContain('🛑 48 100    −$14.88');
+		expect(lost.at(-1)).toBe('Result −0.99R after fees');
+		const even = seen(
+			closeMessage({ ...close, sales: [{ price: 49036.6, usd: -0.001 }] })
+		);
+		expect(even).toContain('🛡 49 036.6  $0.00');
+	});
+
+	it('marks an estimate with ~', () => {
+		const lines = seen(
+			closeMessage({
+				...close,
+				sales: [{ price: 48100, usd: -14.88 }],
+				total: -14.88,
+				exact: false
+			})
+		);
+		expect(lines[0]).toBe('🩸 LONG BTC · ~−$14.88');
+		expect(lines).toContain('🛑 ~48 100   −$14.88');
+		expect(lines.at(-1)).toMatch(/^Result ~−0\.99R/);
+	});
+
+	it('formats durations', () => {
 		expect(duration(5 * 60000)).toBe('5m');
 		expect(duration(26 * 3600000)).toBe('1d 2h');
-		expect(bar(0, 1)).toBe('▱'.repeat(10));
 	});
 
 	it('marks paper trades on the first line', () => {

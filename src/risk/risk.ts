@@ -263,6 +263,7 @@ export interface FillLike {
 	qty: number;
 	commission: number;
 	time?: number;
+	orderId?: string;
 }
 
 /** Fills of one position: those that opened it and those that closed it */
@@ -322,6 +323,49 @@ export function settleFromFills(
 	);
 	const gross = pnl(side, entry, exit, closeQty);
 	return { entry, exit, total: gross.minus(fees), fees };
+}
+
+/** The orders that closed the position, with fees and their share of the entry */
+export function sales(side: 'LONG' | 'SHORT', fills: FillLike[]) {
+	const { opens, closes } = splitFills(side, fills);
+	const bought = sum(opens, fill => fill.qty);
+	if (bought.lte(0)) return [];
+	const cost = sum(opens, fill => new Decimal(fill.price).mul(fill.qty));
+	const fee = sum(opens, fill => fill.commission).div(bought);
+	const orders = new Map<string | undefined, FillLike[]>();
+	for (const fill of closes) {
+		orders.set(fill.orderId, [...(orders.get(fill.orderId) ?? []), fill]);
+	}
+	return [...orders.values()]
+		.map(list => {
+			const qty = sum(list, fill => fill.qty);
+			const price = sum(list, fill =>
+				new Decimal(fill.price).mul(fill.qty)
+			).div(qty);
+			const net = pnl(side, cost.div(bought), price, qty)
+				.minus(sum(list, fill => fill.commission))
+				.minus(fee.mul(qty));
+			return { qty, price, net, time: list[0]!.time ?? 0 };
+		})
+		.sort((a, b) => a.time - b.time);
+}
+
+/** Takes that fit in what is left, the nearest one is cut first */
+export function keptTakes(
+	side: 'LONG' | 'SHORT',
+	takes: { price: Num; qty: Num }[],
+	rest: Num
+) {
+	let left = new Decimal(rest);
+	return takes
+		.toSorted((a, b) => (isTighter(side, a.price, b.price) ? -1 : 1))
+		.map(take => {
+			const qty = Decimal.min(take.qty, left);
+			left = left.minus(qty);
+			return { price: Number(take.price), qty };
+		})
+		.filter(take => take.qty.gt(0))
+		.reverse();
 }
 
 export function lastExit(side: 'LONG' | 'SHORT', fills: FillLike[], size: Num) {

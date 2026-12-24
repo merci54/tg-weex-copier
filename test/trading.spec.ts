@@ -173,9 +173,21 @@ describe('TradingService', () => {
 				skipReason: BY_HAND
 			});
 			expect(t.sent).toHaveLength(1);
-			expect(t.sent[0]).toMatch(/OPEN BY HAND.*EDGEUSDT.*0\.9/s);
+			expect(t.sent[0]).toMatch(/LONG EDGE.*open it by hand.*0\.9/s);
 		}
 	);
+
+	it('shows a limit with the money of every take and of the stop', async () => {
+		const t = await desk();
+		t.price('RIVER', 1.1);
+		await t.signal({ entry: 1, targets: [1.2, 1.3] });
+		const text = t.sent.at(-1)!;
+		// 98.5 coins in halves, less the fees of both sides
+		expect(text).toMatch(/🎯 <code>1\.2\s*<\/code>\s+\+\$9\./);
+		expect(text).toMatch(/🎯 <code>1\.3\s*<\/code>\s+\+\$14\./);
+		expect(text).toMatch(/🛑 <code>0\.9\s*<\/code>\s+−\$(9\.9|10\.0)/);
+		expect(text).toContain('waits for the entry');
+	});
 
 	it('enters by market without a price', async () => {
 		const t = await desk();
@@ -372,7 +384,7 @@ describe('TradingService', () => {
 			await t.tick();
 			expect(await t.exchange.position('RIVERUSDT', 'LONG')).toBeNull();
 			expect(t.orders('TAKE_PROFIT')).toHaveLength(0);
-			expect(t.sent.join('\n')).not.toContain('FILLED');
+			expect(t.sent.join('\n')).not.toContain('🟢');
 			await t.tick();
 			const { qty, pnlUsd, status } = t.position();
 			expect(status).toBe('CLOSED');
@@ -1110,7 +1122,9 @@ describe('TradingService', () => {
 		t.price('RIVER', 1);
 		await t.signal({ ignored: [0.12] });
 		expect(t.position().status).toBe('PENDING');
-		expect(t.sent.at(-1)).toMatch(/OPEN[^]*0\.12 is on the wrong side/);
+		expect(t.sent.at(-1)).toMatch(
+			/⏳ <b>LONG RIVER[^]*0\.12 is on the wrong side/
+		);
 	});
 
 	it.each([
@@ -1156,7 +1170,7 @@ describe('TradingService', () => {
 			.mockRejectedValueOnce(new Error('no database'));
 		await t.signal();
 		expect(t.sent).toHaveLength(1);
-		expect(t.sent[0]).toContain('OPEN');
+		expect(t.sent[0]).toContain('⏳ <b>LONG RIVER');
 		expect(t.prisma.signal.rows[0]!.status).not.toBe('FAILED');
 	});
 

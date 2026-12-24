@@ -72,7 +72,7 @@ describe('PositionMonitor', () => {
 		expect(t.position().status).toBe('OPEN');
 		await t.tick();
 		expect(t.position().status).toBe('CLOSED');
-		expect(t.sent.at(-2)).toMatch(/CLOSED[^]*~−\$[^]*~0\.88/);
+		expect(t.sent.at(-2)).toMatch(/🩸[^]*~−\$[^]*~0\.88/);
 	});
 
 	it('leaves the stop on WEEX when nothing confirms the close', async () => {
@@ -124,7 +124,7 @@ describe('PositionMonitor', () => {
 		await t.tick();
 		await t.tick();
 		expect(t.position().status).toBe('CLOSED');
-		expect(t.sent.filter(text => text.includes('CLOSED'))).toHaveLength(1);
+		expect(t.sent.filter(text => text.includes('Result'))).toHaveLength(1);
 	});
 
 	it('takes the average entry price that WEEX shows for the position', async () => {
@@ -569,8 +569,8 @@ describe('PositionMonitor', () => {
 			await t.exchange.position(...LONG);
 			await t.tick();
 			expect(t.position().status).toBe('CLOSED');
-			expect(t.sent.at(-1)).toMatch(/CLOSED/);
-			expect(t.sent.at(-1)).not.toMatch(/Held/);
+			expect(t.sent.at(-1)).toMatch(/🩸[^]*Result/);
+			expect(t.sent.at(-1)).not.toMatch(/after fees ·/);
 		});
 
 		describe('that filled only in part', () => {
@@ -668,7 +668,7 @@ describe('PositionMonitor', () => {
 			await t.tick();
 			expect(t.position().status).toBe('CLOSED');
 			expect(t.takes()).toHaveLength(0);
-			expect(t.sent.at(-1)).toMatch(/CLOSED[^]*~/);
+			expect(t.sent.at(-1)).toMatch(/Result[^]*~/);
 		});
 
 		it('are not sold when the stop is gone', async () => {
@@ -1056,6 +1056,33 @@ describe('PositionMonitor', () => {
 		expect(await t.exchange.position(...LONG)).toBeNull();
 	});
 
+	it('shows the first take and what waits after it', async () => {
+		const t = await opened();
+		t.price('RIVER', 1.1);
+		await t.tick();
+		const text = t.sent.at(-1)!;
+		expect(text).toMatch(/^🎯 <b>LONG RIVER<\/b> · <b>\+\$3\.\d\d<\/b>/);
+		expect(text).toMatch(
+			/🎯 <code>1\.3\s*<[^]*🎯 <code>1\.2\s*<[^]*✅ <code>1\.1\s*<[^]*sold 40%[^]*🛡 <code>1\.\d+<\/code>\s+stop, breakeven[^]*🔵/
+		);
+		expect(text.match(/🎯 <code>/g)).toHaveLength(2);
+	});
+
+	it('shows every sale of a closed trade, they add up to the result', async () => {
+		const t = await opened();
+		for (const price of [1.1, 1.2, 1.3]) {
+			t.price('RIVER', price);
+			await t.tick();
+		}
+		const text = t.sent.at(-1)!;
+		expect(text.match(/✅/g)).toHaveLength(3);
+		const [total, ...parts] = [...text.matchAll(/\+\$(\d+\.\d\d)/g)].map(
+			match => Number(match[1])
+		);
+		expect(parts.reduce((sum, usd) => sum + usd, 0)).toBeCloseTo(total!, 1);
+		expect(Number(t.position().pnlUsd)).toBeCloseTo(total!, 2);
+	});
+
 	it('leaves a take alone that the owner removed', async () => {
 		const t = await opened();
 		const [take] = t.orders('TAKE_PROFIT');
@@ -1114,7 +1141,7 @@ describe('PositionMonitor', () => {
 		const { status, pnlUsd } = t.position();
 		expect(status).toBe('CLOSED');
 		expect(Number(pnlUsd)).toBeCloseTo(-10, 0);
-		expect(t.sent.at(-1)).toMatch(/CLOSED[^]*0\.9\b[^]*Held/);
+		expect(t.sent.at(-1)).toMatch(/🩸[^]*0\.9\b[^]*after fees · /);
 	});
 
 	it('remembers the wanted stop when the price of the one on WEEX is unknown', async () => {
@@ -1159,7 +1186,7 @@ describe('PositionMonitor', () => {
 		await t.tick();
 		expect(t.position().status).toBe('OPEN');
 		expect(t.stops()[0].trigger).toBe(0.9);
-		expect(t.sent.at(-1)).toMatch(/FILLED[^]*Stop\s+0\.9 /);
+		expect(t.sent.at(-1)).toMatch(/🟢[^]*🛑 <code>0\.9\b(?!5)/);
 		await t.tick();
 		expect(t.stops()[0].trigger).toBe(0.95);
 	});
@@ -1232,8 +1259,8 @@ describe('PositionMonitor', () => {
 		t.price('RIVER', 1);
 		await t.signal({ stop: 0.90004 });
 		await t.tick();
-		const text = t.sent.find(item => item.includes('FILLED'))!;
-		expect(text).toContain('0.9 ');
+		const text = t.sent.find(item => item.includes('🟢'))!;
+		expect(text).toMatch(/🛑 <code>0\.9\b/);
 		expect(text).not.toContain('0.90004');
 	});
 
@@ -1246,9 +1273,9 @@ describe('PositionMonitor', () => {
 			.spyOn(t.exchange, 'position')
 			.mockResolvedValue({ size: 98.5, entryPrice: 1.01 });
 		await t.tick();
-		const text = t.sent.find(item => item.includes('FILLED'))!;
+		const text = t.sent.find(item => item.includes('🟢'))!;
 		// 98.5 * 0.11 and the fees of both sides
-		expect(text).toMatch(/Stop\s+0\.9\s+-10\.89%\s+−\$10\.99/);
+		expect(text).toMatch(/🛑 <code>0\.9\s*<\/code>\s+−\$10\.99/);
 	});
 
 	it('keeps the take numbers of the signal when one take fails', async () => {
@@ -1259,8 +1286,8 @@ describe('PositionMonitor', () => {
 			.spyOn(t.exchange, 'placeTakeProfit')
 			.mockRejectedValueOnce(new Error('WEEX is busy'));
 		await t.tick();
-		const text = t.sent.find(item => item.includes('FILLED'))!;
-		expect(text).toMatch(/TP2\s+1\.2/);
+		const text = t.sent.find(item => item.includes('🟢'))!;
+		expect(text).toMatch(/🎯 <code>1\.2\s*<\/code>\s+\+\$5\./);
 	});
 
 	it('manages a position whose coin WEEX removed from the API list', async () => {

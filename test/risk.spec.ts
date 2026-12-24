@@ -4,6 +4,8 @@ import {
 	roundStop,
 	settleFromFills,
 	lastExit,
+	sales,
+	keptTakes,
 	breakevenPrice,
 	breakevenStop,
 	isTighter,
@@ -463,6 +465,25 @@ describe('settleFromFills on a short with a partial take', () => {
 		expect(result!.total.toNumber()).toBeCloseTo(0.725297, 5);
 	});
 
+	it('splits the result between the sales', () => {
+		const order = (fill: typeof take, orderId: string) => ({
+			...fill,
+			orderId
+		});
+		const half = { ...stop, qty: 1305, commission: 0.0872784 };
+		const list = sales('SHORT', [
+			order(half, 'stop'),
+			order(half, 'stop'),
+			order(take, 'take'),
+			order(open, 'entry')
+		]);
+		expect(list.map(sale => sale.price.toNumber())).toEqual([0.1201, 0.1216]);
+		expect(list.map(sale => sale.qty.toNumber())).toEqual([1740, 2610]);
+		const total = list.reduce((sum, sale) => sum + sale.net.toNumber(), 0);
+		expect(total).toBeCloseTo(0.725297, 5);
+		expect(sales('SHORT', [take])).toEqual([]);
+	});
+
 	it('waits while the take is not in the fills yet', () => {
 		expect(settleFromFills('SHORT', [open], 4350, 1740)).toBeNull();
 	});
@@ -607,5 +628,35 @@ describe('isTighter', () => {
 
 	it('does not call the same stop tighter', () => {
 		expect(isTighter('LONG', '1.0016', 1.0016)).toBe(false);
+	});
+});
+
+describe('keptTakes', () => {
+	const takes = [
+		{ price: 1.1, qty: 40 },
+		{ price: 1.2, qty: 30 },
+		{ price: 1.3, qty: 30 }
+	];
+	const left = (rest: number) =>
+		keptTakes('LONG', takes, rest).map(take => [
+			take.price,
+			take.qty.toNumber()
+		]);
+
+	it('gives a part closed by hand to the nearest take', () => {
+		expect(left(100)).toEqual([
+			[1.1, 40],
+			[1.2, 30],
+			[1.3, 30]
+		]);
+		expect(left(80)).toEqual([
+			[1.1, 20],
+			[1.2, 30],
+			[1.3, 30]
+		]);
+		expect(left(50)).toEqual([
+			[1.2, 20],
+			[1.3, 30]
+		]);
 	});
 });

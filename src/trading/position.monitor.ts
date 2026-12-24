@@ -26,11 +26,13 @@ import {
 	formatQty,
 	isFlat,
 	isTighter,
+	keptTakes,
 	netPnl,
 	type Num,
 	openedQty,
 	roundStop,
 	roundPrice,
+	sales,
 	splitQty,
 	settleFromFills,
 	lastExit,
@@ -358,8 +360,8 @@ export class PositionMonitor
 		const scale = scaleOf(symbol, position.signal.symbol);
 		const original = scalePrice(Number(position.signal.stop), scale);
 		let stop = Number(position.stopPrice);
-		const pnlAt = (price: number | string) =>
-			netPnl(side, entryPrice, price, qty, this.fee(info.takerFee)).toNumber();
+		const pnlAt = (price: Num, part: Num = qty) =>
+			netPnl(side, entryPrice, price, part, this.fee(info.takerFee)).toNumber();
 		// The author may have edited it to one the bot refused
 		const allowed =
 			-pnlAt(original) <= Number(position.riskUsd) * RISK_TOLERANCE;
@@ -463,11 +465,15 @@ export class PositionMonitor
 				fillMessage({
 					side,
 					symbol,
-					entry: Number(entryPrice),
-					qty: qty.toString(),
+					leverage: position.leverage,
+					riskUsd: Number(position.riskUsd),
+					entry: entryPrice,
 					stop: Number(stopPrice),
 					atStop: pnlAt(stopPrice),
-					takes
+					takes: takes.map(take => ({
+						price: take.price,
+						usd: pnlAt(take.price, take.qty)
+					}))
 				})
 			);
 		}
@@ -682,6 +688,13 @@ export class PositionMonitor
 	}
 
 	/** Fills carry the id of the stop, take or market order that made them */
+	private toMoney(this: void, sale: { price: Decimal; net: Decimal }) {
+		return {
+			price: Number(sale.price.toPrecision(8)),
+			usd: sale.net.toNumber()
+		};
+	}
+
 	private markFilled(positionId: number, fills: Fill[]) {
 		const ids = [...new Set(fills.map(fill => fill.orderId))];
 		return this.prisma.order.updateMany({
@@ -970,9 +983,10 @@ export class PositionMonitor
 				side,
 				symbol,
 				entry: entryPrice,
-				exit,
+				sales: settled
+					? sales(side, fills).map(this.toMoney)
+					: [{ price: exit, usd: total.toNumber() }],
 				exact: settled !== null,
-				parts: new Set(fills.map(fill => fill.orderId)).size - 1,
 				total: total.toNumber(),
 				riskUsd: Number(position.riskUsd),
 				heldMs: position.openedAt
@@ -1024,6 +1038,22 @@ export class PositionMonitor
 			note = moved.note;
 		}
 		const rest = settled ? await this.planRest(position.id, fills) : [];
+		const planned = await this.prisma.order.findMany({
+			where: { positionId: position.id, kind: 'TAKE_PROFIT', status: 'NEW' }
+		});
+		const filled = new Set(fills.map(fill => fill.orderId));
+		const takes = planned.filter(
+			order => !filled.has(order.exchangeOrderId ?? '')
+		);
+		const usdAt = (at: Num, part: Num) =>
+			netPnl(side, entry, at, part, this.fee(takerFee)).toNumber();
+		const stop = Number(data.stopPrice ?? stopPrice);
+		const before = qty.minus(position.remainingQty.toString());
+		let sum = ZERO;
+		const earlier = sales(side, fills).filter(sale => {
+			sum = sum.plus(sale.qty);
+			return sum.lte(before.mul(1.01));
+		});
 		await this.prisma.$transaction([
 			this.prisma.position.update({ where: { id: position.id }, data }),
 			this.markFilled(position.id, fills),
@@ -1033,15 +1063,30 @@ export class PositionMonitor
 			partMessage({
 				side,
 				symbol,
+				riskUsd: Number(position.riskUsd),
+				entry: Number(entry),
 				closed: closed.toNumber(),
 				total: Number(position.qty),
-				left: size.toNumber(),
 				price: exitPrice,
 				exact: partPrice !== null,
-				partPnl: total.minus(realized).toNumber(),
+				partUsd: total.minus(realized).toNumber(),
 				realized: total.toNumber(),
-				riskUsd: Number(position.riskUsd),
-				note
+				earlier: earlier.map(this.toMoney),
+				stop,
+				stopUsd: usdAt(stop, size),
+				takes: keptTakes(
+					side,
+					takes.map(order => ({
+						price: String(order.price),
+						qty: order.qty.toString()
+					})),
+					size
+				).map(take => ({
+					price: take.price,
+					usd: usdAt(take.price, take.qty)
+				})),
+				// The new stop is in the list of prices already
+				note: data.stopPrice ? '' : note
 			})
 		);
 	}

@@ -1,3 +1,4 @@
+import Decimal from 'decimal.js';
 import { money } from '../telegram/bot.format';
 
 const dollars = (value: number) => money(value).replace('+', '');
@@ -9,22 +10,29 @@ export function esc(text: string) {
 		.replace(/>/g, '&gt;');
 }
 
-export function rr(entry: number, stop: number, target: number) {
-	const risk = Math.abs(entry - stop);
-	return risk ? Math.abs(target - entry) / risk : 0;
+const NBSP = '\u00a0';
+
+function usd(value: number) {
+	return money(Math.round(value * 100) / 100);
 }
 
-function signed(value: number, digits = 2) {
-	const text = value.toFixed(digits);
-	return value > 0 ? `+${text}` : text;
+/** 0.33R, 1.4R, −0.99R */
+function inR(value: number, riskUsd: number) {
+	return `${String(Number((value / riskUsd).toFixed(2))).replace('-', '−')}R`;
 }
 
-function share(part: number, whole: number) {
-	return whole > 0 ? Math.round((part / whole) * 100) : 0;
+function coin(symbol: string) {
+	return symbol.replace(/USDT$/, '');
 }
 
-function stopDistance(entry: number, stop: number) {
-	return `${signed(((stop - entry) / entry) * 100)}%`;
+function plainPrice(price: number) {
+	return new Decimal(price).toFixed();
+}
+
+function nicePrice(price: number) {
+	const [whole, rest] = plainPrice(price).split('.');
+	const grouped = whole!.replace(/\B(?=(\d{3})+$)/g, NBSP);
+	return rest ? `${grouped}.${rest}` : grouped;
 }
 
 export function duration(ms: number) {
@@ -37,34 +45,68 @@ export function duration(ms: number) {
 	return `${rest}m`;
 }
 
-export function bar(part: number, whole: number, size = 10) {
-	const filled = Math.min(size, Math.max(0, Math.round((part / whole) * size)));
-	return '▰'.repeat(filled) + '▱'.repeat(size - filled);
+function name(side: string, symbol: string) {
+	return `<b>${esc(side)} ${esc(coin(symbol))}</b>`;
 }
 
-export function table(rows: (string | number)[][]) {
-	const widths: number[] = [];
-	for (const row of rows) {
-		row.forEach((cell, index) => {
-			widths[index] = Math.max(widths[index] ?? 0, String(cell).length);
-		});
-	}
-	const lines = rows.map(row =>
-		row
-			.map((cell, index) =>
-				index === row.length - 1
-					? String(cell)
-					: String(cell).padEnd(widths[index]!)
-			)
-			.join('  ')
-			.trimEnd()
-	);
-	return `<pre>${esc(lines.join('\n'))}</pre>`;
+/** What the trade earns or loses when it sells a part at this price */
+export interface Money {
+	price: number;
+	usd: number;
 }
 
-function header(icon: string, title: string, side: string, symbol: string) {
-	return `${icon} <b>${esc(title)} · ${esc(side)} ${esc(symbol)}</b>`;
+interface Step {
+	icon: string;
+	price: number;
+	text: string;
+	about?: boolean;
 }
+
+/** Prices from the highest to the lowest, as on a chart */
+function ladder(steps: Step[], toCopy = false) {
+	const show = toCopy ? plainPrice : nicePrice;
+	const rows = steps
+		.toSorted((a, b) => b.price - a.price)
+		.map(step => ({
+			...step,
+			cell: `${step.about ? '~' : ''}${show(step.price)}`
+		}));
+	const width = toCopy ? 0 : Math.max(...rows.map(row => row.cell.length));
+	return rows
+		.map(
+			({ icon, cell, text }) =>
+				`${icon} <code>${cell.padEnd(width, NBSP)}</code>  ${text}`
+		)
+		.join('\n');
+}
+
+const target = (take: Money): Step => ({
+	icon: '🎯',
+	price: take.price,
+	text: usd(take.usd)
+});
+
+const entryStep = (price: number, text = 'entry'): Step => ({
+	icon: '🔵',
+	price,
+	text
+});
+
+function allTargets(takes: Money[], riskUsd: number) {
+	if (!takes.length) return '⚠️ no takes placed';
+	const total = takes.reduce((sum, take) => sum + take.usd, 0);
+	const label =
+		takes.length === 1
+			? 'At the target'
+			: takes.length === 2
+				? 'Both targets'
+				: `All ${takes.length} targets`;
+	return `${label} <b>${usd(total)}</b> · ${inR(total, riskUsd)}`;
+}
+
+/** Fees alone, not a real loss */
+const isEven = (value: number, riskUsd: number) =>
+	Math.abs(value) < riskUsd * 0.05;
 
 export interface OpenInfo {
 	side: string;
@@ -73,110 +115,137 @@ export interface OpenInfo {
 	market: boolean;
 	entry: number;
 	stop: number;
+	/** What the trade makes at the stop, with fees */
+	atStop: number;
 	qty: string;
 	riskUsd: number;
 	margin: number;
-	targets: number[];
+	takes: Money[];
 	manual?: boolean;
 	note?: string;
 }
 
 export function openMessage(info: OpenInfo) {
-	const notional = Number(info.qty) * info.entry;
-	const title = info.manual
-		? header('✋', 'OPEN BY HAND', info.side, info.symbol)
-		: header('🟢', 'OPEN', info.side, info.symbol);
+	const { side, symbol, entry, riskUsd } = info;
+	const title = `${name(side, symbol)} · x${info.leverage}`;
+	const size = `Size ${info.qty} · margin ${dollars(info.margin)} · risk ${dollars(riskUsd)}`;
+	const note = info.note ? [`⚠️ ${esc(info.note)}`] : [];
+	if (info.market && !info.manual) {
+		return [
+			`⏳ ${title}`,
+			`${side === 'SHORT' ? 'Selling' : 'Buying'} at market, about ${nicePrice(entry)}`,
+			size,
+			...note
+		].join('\n');
+	}
 	return [
-		`${title}  x${info.leverage}`,
-		table([
-			['Entry', info.market ? `market ~${info.entry}` : `limit ${info.entry}`],
-			['Stop', info.stop, stopDistance(info.entry, info.stop)],
-			['Size', info.qty, `≈ ${dollars(notional)}`],
-			['Margin', dollars(info.margin)],
-			['Risk', dollars(info.riskUsd), '1R'],
-			...info.targets.map((target, index) => [
-				`TP${index + 1}`,
-				target,
-				`${rr(info.entry, info.stop, target).toFixed(1)}R`
-			])
-		]),
 		info.manual
-			? 'WEEX does not allow this coin over the API, the bot does not track it. Open it yourself with these numbers'
-			: '',
-		info.note ? `⚠️ ${esc(info.note)}` : ''
-	]
-		.filter(Boolean)
-		.join('\n');
+			? `✋ ${title} · open it by hand`
+			: `⏳ ${title} · waits for the entry`,
+		'',
+		ladder(
+			[
+				...info.takes.map(target),
+				entryStep(entry, info.market ? 'entry, at market' : 'entry'),
+				{ icon: '🛑', price: info.stop, text: usd(info.atStop) }
+			],
+			// These are copied into WEEX
+			info.manual
+		),
+		'',
+		allTargets(info.takes, riskUsd),
+		size,
+		...(info.manual
+			? [
+					'WEEX does not allow this coin over the API, the bot does not track it. Open it yourself with these numbers'
+				]
+			: []),
+		...note
+	].join('\n');
 }
 
 export interface FillInfo {
 	side: string;
 	symbol: string;
+	leverage: number;
+	riskUsd: number;
 	entry: number;
-	qty: string;
 	stop: number;
 	/** What the whole trade makes if the stop fires now, with fees */
 	atStop: number;
-	takes: { qty: string; price: number }[];
+	takes: Money[];
 }
 
 export function fillMessage(info: FillInfo) {
 	return [
-		header('✅', 'FILLED', info.side, info.symbol),
-		table([
-			['Entry', info.entry],
-			['Size', info.qty],
-			[
-				'Stop',
-				info.stop,
-				stopDistance(info.entry, info.stop),
-				money(info.atStop)
-			],
-			...info.takes.map((take, index) => [
-				`TP${index + 1}`,
-				take.price,
-				`${rr(info.entry, info.stop, take.price).toFixed(1)}R`,
-				take.qty
-			])
+		`🟢 ${name(info.side, info.symbol)} · x${info.leverage}`,
+		'',
+		ladder([
+			...info.takes.map(target),
+			entryStep(info.entry, '<b>entry</b>'),
+			{ icon: '🛑', price: info.stop, text: usd(info.atStop) }
 		]),
-		...(info.takes.length ? [] : ['⚠️ no takes placed'])
+		'',
+		allTargets(info.takes, info.riskUsd)
 	].join('\n');
 }
 
 export interface PartInfo {
 	side: string;
 	symbol: string;
+	riskUsd: number;
+	entry: number;
 	closed: number;
 	total: number;
-	left: number;
 	price: number;
-	partPnl: number;
-	realized: number;
-	riskUsd: number;
 	exact?: boolean;
+	partUsd: number;
+	/** With the parts closed earlier */
+	realized: number;
+	earlier: Money[];
+	stop: number;
+	/** What is left makes this at the stop */
+	stopUsd: number;
+	takes: Money[];
 	note?: string;
 }
 
+function sale({ price, usd: value }: Money, riskUsd: number): Step {
+	const even = value < 0 && isEven(value, riskUsd);
+	return {
+		icon: value >= 0 ? '✅' : even ? '🛡' : '🛑',
+		price,
+		text: usd(value)
+	};
+}
+
 export function partMessage(info: PartInfo) {
-	const icon = info.partPnl >= 0 ? '🎯' : '🔻';
+	const { side, riskUsd, partUsd, realized } = info;
+	const percent = Math.round((info.closed / info.total) * 100);
+	const verb = side === 'SHORT' ? 'closed' : 'sold';
+	const even = isEven(info.stopUsd, riskUsd);
+	const sum = info.earlier.length ? `<b>${usd(realized)}</b> · ` : '';
 	return [
-		header(icon, 'PARTIAL', info.side, info.symbol),
-		table([
-			[
-				'Closed',
-				`${info.closed} of ${info.total}`,
-				`${share(info.closed, info.total)}%`
-			],
-			['Price', info.exact ? info.price : `~${info.price}`],
-			['Part', money(info.partPnl), `${signed(info.partPnl / info.riskUsd)}R`],
-			[
-				'Total',
-				money(info.realized),
-				`${signed(info.realized / info.riskUsd)}R`
-			],
-			['Left', info.left, `${share(info.left, info.total)}%`]
+		`${partUsd >= 0 ? '🎯' : '🔻'} ${name(side, info.symbol)} · <b>${usd(partUsd)}</b>`,
+		'',
+		ladder([
+			...info.takes.map(target),
+			...info.earlier.map(item => sale(item, riskUsd)),
+			{
+				icon: partUsd >= 0 ? '✅' : '🔻',
+				price: info.price,
+				about: !info.exact,
+				text: `<b>${verb} ${percent === 50 ? 'half' : `${percent}%`}</b>`
+			},
+			{
+				icon: even || info.stopUsd > 0 ? '🛡' : '🛑',
+				price: info.stop,
+				text: even ? 'stop, breakeven' : `stop, ${usd(info.stopUsd)}`
+			},
+			entryStep(info.entry)
 		]),
-		`${bar(info.left, info.total)} ${share(info.left, info.total)}% still open`,
+		'',
+		`${realized >= 0 ? 'Already earned' : 'So far'} ${sum}<b>${inR(realized, riskUsd)}</b> after fees`,
 		...(info.note ? [`🛡 ${esc(info.note)}`] : [])
 	].join('\n');
 }
@@ -184,33 +253,30 @@ export function partMessage(info: PartInfo) {
 export interface CloseInfo {
 	side: string;
 	symbol: string;
-	entry: number;
-	exit: number;
-	total: number;
 	riskUsd: number;
+	entry: number;
+	sales: Money[];
+	total: number;
 	heldMs: number | null;
 	exact?: boolean;
-	/** How many orders closed it, the exit is their average price */
-	parts?: number;
 }
 
 export function closeMessage(info: CloseInfo) {
-	const icon = info.total >= 0 ? '💰' : '🩸';
+	const { riskUsd, total } = info;
 	const about = info.exact ? '' : '~';
-	const exit = [`${about}${info.exit}`];
-	if (info.parts && info.parts > 1) exit.push('average');
+	const held = info.heldMs === null ? '' : ` · ${duration(info.heldMs)}`;
 	return [
-		`${header(icon, 'CLOSED', info.side, info.symbol)}  whole position`,
-		table([
-			[
-				'Result',
-				`${about}${money(info.total)}`,
-				`${signed(info.total / info.riskUsd)}R`
-			],
-			['Entry', info.entry],
-			['Exit', ...exit],
-			...(info.heldMs === null ? [] : [['Held', duration(info.heldMs)]])
-		])
+		`${total >= 0 ? '💰' : '🩸'} ${name(info.side, info.symbol)} · <b>${about}${usd(total)}</b>`,
+		'',
+		ladder([
+			...info.sales.map(item => ({
+				...sale(item, riskUsd),
+				about: !info.exact
+			})),
+			entryStep(info.entry)
+		]),
+		'',
+		`Result <b>${about}${inR(total, riskUsd)}</b> after fees${held}`
 	].join('\n');
 }
 
