@@ -1,8 +1,6 @@
-import { CUES, normalize } from '../parser/signal.parser';
 import type { ParseResult } from '../parser/signal.types';
 
+/** Authors keep finding new words for old commands, so Claude sees every text */
 export function needsAi(text: string, parsed: ParseResult): boolean {
-	if (parsed.kind !== 'none') return true;
-	const normalized = normalize(text);
-	return CUES.some(cue => cue.test(normalized));
+	return parsed.kind !== 'none' || /\p{L}/u.test(text);
 }

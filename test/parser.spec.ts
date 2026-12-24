@@ -1,6 +1,7 @@
+import { describeUpdate } from '../src/ai/ai.result';
 import { parseMessage } from '../src/parser/signal.parser';
-import { validateSignal } from '../src/parser/signal.validator';
-import { ParsedSignal } from '../src/parser/signal.types';
+import { splitTargets, validateSignal } from '../src/parser/signal.validator';
+import type { ParsedSignal, ParsedUpdate } from '../src/parser/signal.types';
 
 const asSignal = (text: string) => {
 	const result = parseMessage(text);
@@ -266,6 +267,30 @@ describe('parseMessage: community updates', () => {
 	});
 });
 
+describe('updates about all trades', () => {
+	const all = (text: string) => {
+		const result = parseMessage(text);
+		return result.kind === 'update' ? result.all : null;
+	};
+
+	it.each([
+		'По всем позам часть фикс и стоп в бу',
+		'По всем позициям стоп в бу',
+		'Закрываем все сделки, рынок уходит вниз',
+		'Закрыл все позиции',
+		'Все позы закрыл',
+		'По всем сделкам закрываемся',
+		'Закрываю по всем позициям'
+	])('are read as such: %s', text => expect(all(text)).toBe(true));
+
+	it.each([
+		'Всем поздравления, закрыл',
+		'По всем сделкам в плюсе, эту закрыл',
+		'Все цели взяли, закрыл',
+		'Закрыл все'
+	])('are not read into: %s', text => expect(all(text)).toBe(false));
+});
+
 describe('partial fixes', () => {
 	it('reads a partial fix with breakeven', () => {
 		expect(parseMessage('Часть фикс и стоп в бу🆗')).toMatchObject({
@@ -487,6 +512,311 @@ describe('negations and stop moves', () => {
 	});
 });
 
+/** What a post asks for in one line, e.g. "PARTIAL 30% take 2" */
+const read = (text: string) => {
+	const result = parseMessage(text);
+	return result.kind === 'update' ? describeUpdate(result) : result.kind;
+};
+
+describe('real wordings of the author', () => {
+	it.each([
+		['Стоп подвинул на 0.86', 0.86],
+		['Стоп на 1.016', 1.016],
+		['Минимизируем риск , стоп смещаю на 0.234', 0.234],
+		['Стоп смещаю на 0.474❗️', 0.474],
+		['Стоп смешаю на 1.946\nТем самым риск уменьшаем в 3 раза', 1.946],
+		['Стоп подвинул на 25380', 25380],
+		['Стоп смещаю на 0.529, пока не дает той реакции', 0.529],
+		['Стоп перенёс на 0.5', 0.5],
+		['Стоп поднял на 1.02', 1.02],
+		['ETH лонг, стоп переношу на 2600', 2600],
+		[
+			'Стоп переношу на 1.014.\nЕсли ниже уйдет-смысла уже не будет. По желанию можно закрыть, я держу дальше.',
+			1.014
+		],
+		[
+			'Стоп переношу за ближайший хай на 5м\nБайбит это 0.5795\nВикс 0.569',
+			0.569
+		],
+		['Стоп двигаю: 0.569 викс, 0.5795 байбит', 0.569],
+		['Стоп переношу на викс 5м это 0.569', 0.569],
+		['Стоп двигаю, викс 15м 0.569', 0.569],
+		['Стоп двигаю за лой 4 часа на викс, 0.569', 0.569],
+		['Стоп переношу за лой на 5-минутке, 84.5', 84.5],
+		['Стоп переношу за хай на 15м, это 196.4', 196.4],
+		['Стоп двигаю на 4ч уровень 0.86', 0.86],
+		['Стоп переношу с 0.80 до 0.86', 0.86],
+		['Стоп ставлю на твх 0.86', 0.86],
+		['Стоп переношу за лой на 15 минутке, 0.86', 0.86],
+		['Стоп двигаю на 2% ниже, 0.86', 0.86],
+		['Стоп переношу на 1.014. Следующая цель на 1.2', 1.014],
+		['Стоп на 1.016.', 1.016],
+		['На 0.86 переставил стоп', 0.86],
+		['Стоп переношу на 95 часть позиции держу', 95]
+	])('"%s" moves the stop to %s', (text, price) => {
+		expect(read(text)).toBe(`MOVE_STOP ${price}`);
+	});
+
+	it.each([
+		'Стоп переношу за хай на 1ч',
+		'Стоп переношу за хай на 4-х часовом',
+		'Стоп двигаю на 2% ниже',
+		'Лимитку смещаю на 0.52, стоп прежний',
+		'Дошли до 1.2, стоп подвинул ближе'
+	])('"%s" names no price', text => {
+		expect(read(text)).toBe('none');
+	});
+
+	it.each([
+		['Вторую цель закрыл руками на текущих🆗', 'PARTIAL take 2'],
+		['Вторую цель крою руками на текущих🆗', 'PARTIAL take 2'],
+		['Первый по рынку закрываю', 'PARTIAL take 1'],
+		['Первый тейк крою по рынку', 'PARTIAL take 1'],
+		['Третью прикрою руками, что-то он долго думает🆗', 'PARTIAL take 3'],
+		['Вторую руками по рынку🆗', 'PARTIAL take 2'],
+		['Закрыл первую', 'PARTIAL take 1'],
+		['Закрыл первый и второй тейк', 'PARTIAL take 1'],
+		['Закрыл тп1', 'PARTIAL take 1'],
+		['Закрыл 1 тейк', 'PARTIAL take 1'],
+		['Вторую цель закрыл, первую уже взяло', 'PARTIAL take 2'],
+		['2й тейк закрыл руками', 'PARTIAL take 2'],
+		['Фиксирую тп2 по рынку', 'PARTIAL take 2'],
+		[
+			'Биткоин подходит к зоне разворота, поэтому крою вторую цель по текущим.',
+			'PARTIAL take 2'
+		],
+		[
+			'У кого не забрало первую цель-зафиксируйте её руками🆗',
+			'PARTIAL take 1'
+		],
+		['Фикс части от первого тейка🆗', 'PARTIAL take 1'],
+		['Часть прикрыл', 'PARTIAL'],
+		['Еще часть прикрою руками', 'PARTIAL'],
+		['Закрыл большую часть, остаток тяну до финальной цели🆗', 'PARTIAL'],
+		['Фиксанем процентов 20, чтоб не с пустыми руками.', 'PARTIAL 20%'],
+		['50% закрыл', 'PARTIAL 50%'],
+		['Прикрыл половину', 'PARTIAL 50%'],
+		['1/2 забрал', 'PARTIAL 50%'],
+		['Закрыл 40%, все по плану', 'PARTIAL 40%'],
+		['Закрыл 50 процентов', 'PARTIAL 50%'],
+		['Закрыл 33.3%', 'PARTIAL 33.3%'],
+		['Зафиксировал 30%', 'PARTIAL 30%'],
+		['Закрыл\n40%', 'PARTIAL 40%'],
+		['Закрыл по рынку 30%', 'PARTIAL 30%'],
+		['50% позиции закрыл', 'PARTIAL 50%'],
+		['Закрыл 40% позиции, 5% чистого', 'PARTIAL 40%'],
+		['Закрывайте 50%', 'PARTIAL 50%'],
+		['Закрывайте первый тейк', 'PARTIAL take 1'],
+		['Закрывайте первую цель руками', 'PARTIAL take 1'],
+		['Закрываю по рынку первый тейк', 'PARTIAL take 1'],
+		['Фиксирую первый тейк, 5% чистого', 'PARTIAL take 1'],
+		['Фикс 30-40% и стоп в бу', 'BREAKEVEN with a part 40%'],
+		['Закрыл 40% профит 5%', 'PARTIAL 40%'],
+		['Зафиксировал 50% прибыли\n3%🔥', 'PARTIAL 50%'],
+		['Закрыл 50% в плюс\n3%🔥', 'PARTIAL 50%']
+	])('"%s" is %s', (text, expected) => {
+		expect(read(text)).toBe(expected);
+	});
+
+	it.each([
+		'Закрыл🆗\n10% чистого на таких объемах это отлично!',
+		'Закрыл, 4% чистого',
+		'Закрыл 4% чистого',
+		'Закрыл 5 процентов чистого',
+		'Закрыл, PNL 12%',
+		'Закрыл с профитом 3%',
+		'Закрыл в +3%',
+		'Закрыл 100%',
+		'Фиксирую всё',
+		'Фиксирую остаток',
+		'Фикс всей позиции по рынку',
+		'Закрыл вторую половину',
+		'Закрываюсь',
+		'Вышел по рынку',
+		'Закрывайте в бу',
+		'Эту фигню давайте закроем, не моя монетка…',
+		'Закрыл полностью возле этого тейка, в бу не хочется отлетать',
+		'Объемы пропали после первого импульса, закрываю на текущих…',
+		'Закрыл потому что очень слабо выглядит.\nСвеча на битке +1.2%, а тут 0.8%',
+		'Закрыл вторую позицию',
+		'У второй цели закрыл',
+		'Возле первого тейка закрыл руками',
+		'На втором тейке закрыл',
+		'До второй цели закрыл',
+		'После первого тейка закрыл остаток',
+		'После первой цели закрыл всё',
+		'Крою по рынку',
+		'Закрыли по рынку',
+		'Закрыл🆗 Кто еще держит?'
+	])('"%s" closes the trade', text => {
+		expect(read(text)).toBe('CLOSE');
+	});
+
+	it.each([
+		'Вовремя закрыли. Перекрыли убыток и немного на карман положили.',
+		'Все закрыли в +? Ткните реакцию если нормально закрыли',
+		'Так бывает, надеюсь если не в профит, то хотя бы в бу закрыли.',
+		'Все успели в плюс закрыть нормальный?',
+		'Вижу что некоторые пофиксили вторую цель руками, молодцы!',
+		'Крыть скорее всего будем руками',
+		'Часть первого тейка можно прикрыть🆗',
+		'Можно закрыть в бу перед новостями. Я держу с риском 0.5% на стоп',
+		'Учитывая что стоп сдвинули в бу, можно еще часть фикс🆗',
+		'Чуть цифры в стопе перепутал, поправил',
+		'Закрыл бы, но жду',
+		'Если дойдет до 0.9, стоп в бу',
+		'После первой цели стоп в бу',
+		'После первой цели закрою остаток',
+		'Как только возьмет первую, стоп в бу',
+		'Как возьмет первую-стоп в бу',
+		'Закроем если уйдет ниже',
+		'Кто закрыл - молодцы',
+		'Неделю закрываем в плюс',
+		'Вчера закрыли в плюс 5R',
+		'Гэп закрыли',
+		'Закрыли по стопу',
+		'Убрали лимитки сразу после нашего выхода😑',
+		'Вышел отчет по инфляции',
+		'Закрыл день в плюс',
+		'Думаю, закроем день выше 1.8',
+		'Стоп не в бу',
+		'Стоп в бу рано',
+		'Стоп в бу не ставим',
+		'Пока не буду двигать стоп в бу',
+		'Стоп будет на 1.02',
+		'За стопом буду следить'
+	])('"%s" asks for nothing', text => {
+		expect(read(text)).toBe('none');
+	});
+
+	it.each([
+		['Добавляю фиксацию на 0.86', 'MOVE_TAKE 0.86'],
+		['Тут добавляю промежуточный тейк на 0.00105!', 'MOVE_TAKE 0.00105'],
+		['Второй тейк смещаю на 82.36', 'MOVE_TAKE 82.36 take 2'],
+		['Добавляю фиксацию 0.86', 'MOVE_TAKE 0.86'],
+		['Ставлю тейк 2 на 0.5', 'MOVE_TAKE 0.5 take 2'],
+		['Стоп в бу, добавляю фиксацию на 0.86', 'BREAKEVEN'],
+		['Первую цель забрали, после фиксации стоп в бу', 'BREAKEVEN']
+	])('"%s" sells nothing now', (text, expected) => {
+		expect(read(text)).toBe(expected);
+	});
+
+	it.each([
+		['Стоп на твх', 'BREAKEVEN'],
+		['Стоп переношу на точку входа', 'BREAKEVEN'],
+		['После первой фиксации перенес стоп в бу', 'BREAKEVEN'],
+		['БУ🆗', 'BREAKEVEN'],
+		['Стоп в бу, если вдруг кто не читает приписку к сигналу😅', 'BREAKEVEN'],
+		['Закрыл все позиции', 'CLOSE all'],
+		['Отмена', 'CANCEL_ENTRY'],
+		['Отменяем вход', 'CANCEL_ENTRY'],
+		['Удаляю лимитку', 'CANCEL_ENTRY']
+	])('"%s" is %s', (text, expected) => {
+		expect(read(text)).toBe(expected);
+	});
+
+	it.each([
+		['Закрыл тут где-то 30%', true],
+		['Закрываю, первый тейк уже не дадут', true],
+		['Закрыл у второй цели', true],
+		['У второй цели закрыл', true],
+		['Закрыл🆗\n10% чистого\n2%🔥', undefined],
+		['Закрыл 50% в плюс', true],
+		['Закрыл 4% чистого', undefined],
+		['Закрыл по рынку', undefined],
+		['Закрыл полностью у второго тейка', undefined],
+		['Закрыл🆗\n10% чистого', undefined]
+	])('says when "%s" may be about a part', (text, unsure) => {
+		const result = parseMessage(text);
+		expect(result).toMatchObject({ kind: 'update', action: 'CLOSE' });
+		expect((result as ParsedUpdate).unsure).toBe(unsure);
+	});
+
+	it.each([
+		['Закрыл, не буду держать на ночь', true],
+		['Закрыл половину, не буду рисковать', undefined],
+		['Закрыл первый тейк, не буду держать', undefined],
+		['Закрыл бы, но не буду спешить', undefined],
+		['Закрыл, не буду держать на ночь. '.padEnd(230, 'так '), undefined]
+	])('marks a close next to a side remark: "%s"', (text, closes) => {
+		const result = parseMessage(text);
+		expect(result.kind).toBe('none');
+		expect((result as { closes?: boolean }).closes).toBe(closes);
+	});
+
+	it('finds no command in a long story', () => {
+		const story = 'Объясню почему сдвинули стоп в бу. '.padEnd(230, 'так ');
+		expect(read(story)).toBe('none');
+	});
+
+	it('finds no command in the footer of an unfinished signal', () => {
+		const footer =
+			'РМ берите такой, чтобы потеря была не больше 1-3% от депозита!\nПосле первой фиксации-стоп в бу!';
+		expect(read(`XRP LONG⬆️\n🔴Вход: рынок\n❌Стоп:\n\n${footer}`)).toBe(
+			'none'
+		);
+	});
+
+	it.each([
+		['Вход: рынок', undefined],
+		['Вход: рынок 1.02', undefined],
+		['Вход: 1.02', undefined],
+		['Лимитка: 1.02', true],
+		['Набираю тут', true]
+	])('says when "%s" is not a clear entry', (entry, noEntry) => {
+		const post = `#XRP LONG\n${entry}\nСтоп 0.9\nЦели: 1.1`;
+		expect(asSignal(post).noEntry).toBe(noEntry);
+	});
+
+	it('reads a line with a note about the risk in brackets', () => {
+		expect(
+			asSignal('#XRP LONG\nСтоп: 0.9 (риск 1%)\nЦели: 1.1; 1.2 (риск 2)')
+		).toMatchObject({ stop: 0.9, targets: [1.1, 1.2] });
+	});
+
+	it('does not take keycap numbers for targets', () => {
+		expect(
+			asSignal('#XRP LONG\nСтоп 0.9\nЦели:\n1️⃣ 1.1\n2️⃣ 1.2').targets
+		).toEqual([1.1, 1.2]);
+	});
+
+	it('tells which targets it left out', () => {
+		expect(
+			asSignal('#DOGE LONG\nСтоп: 0.0946\nЦели: 0.0976; 0.0998; 0.01044')
+		).toMatchObject({ targets: [0.0976, 0.0998], ignored: [0.01044] });
+	});
+});
+
+describe('splitTargets', () => {
+	const evaa: ParsedSignal = {
+		kind: 'signal',
+		symbol: 'EVAA',
+		side: 'LONG',
+		entry: null,
+		stop: 1.1,
+		targets: [1.4, 2.54, 3.85]
+	};
+
+	it('keeps the far targets of a real signal', () => {
+		// The coin stood at 1.08 when the author named 3.85
+		expect(splitTargets(evaa, 1.08)).toEqual({ near: evaa.targets, far: [] });
+	});
+
+	it('drops only the target that is out of reach', () => {
+		const typo = { ...evaa, targets: [1.4, 2.54, 38.5] };
+		expect(splitTargets(typo, 1.25)).toEqual({
+			near: [1.4, 2.54],
+			far: [38.5]
+		});
+	});
+
+	it('keeps everything when the first target is a typo', () => {
+		const typo = { ...evaa, targets: [14, 2.54] };
+		expect(splitTargets(typo, 1.25).far).toEqual([]);
+		expect(validateSignal(typo, 1.25, 15)).toMatch(/14 is too far/);
+	});
+});
+
 describe('validateSignal: far targets', () => {
 	it('keeps the far shitcoin targets the channel really posts', () => {
 		const long: ParsedSignal = {
@@ -509,7 +839,7 @@ describe('validateSignal: far targets', () => {
 		expect(validateSignal(short, 0.3168, 15)).toBeNull();
 	});
 
-	it('rejects a long target more than 3x the entry', () => {
+	it('rejects a long target more than 5x the entry', () => {
 		const signal: ParsedSignal = {
 			kind: 'signal',
 			symbol: 'BTC',

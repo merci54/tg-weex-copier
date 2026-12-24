@@ -22,6 +22,29 @@ export function chunks(text: string, limit = LIMIT) {
 	return parts;
 }
 
+export class BotError extends Error {
+	constructor(
+		message: string,
+		readonly code: number,
+		readonly retryAfterMs = 0
+	) {
+		super(message);
+	}
+
+	/** Telegram will refuse the same message again */
+	get final() {
+		return this.code >= 400 && this.code < 500 && this.code !== 429;
+	}
+}
+
+interface Answer<T> {
+	ok: boolean;
+	result: T;
+	error_code?: number;
+	description?: string;
+	parameters?: { retry_after?: number };
+}
+
 @Injectable()
 export class BotApi {
 	constructor(
@@ -50,13 +73,13 @@ export class BotApi {
 				signal: signal ? AbortSignal.any([signal, timeout]) : timeout
 			}
 		);
-		const data = (await response.json()) as {
-			ok: boolean;
-			result: T;
-			description?: string;
-		};
-		if (!data.ok) throw new Error(data.description ?? `${method} failed`);
-		return data.result;
+		const data = (await response.json().catch(() => null)) as Answer<T> | null;
+		if (data?.ok) return data.result;
+		throw new BotError(
+			data?.description ?? `${method} answered ${response.status}`,
+			data?.error_code ?? response.status,
+			(data?.parameters?.retry_after ?? 0) * 1000
+		);
 	}
 
 	async send(chatId: string, text: string, extra: object = {}) {

@@ -1,5 +1,7 @@
 import { money } from '../telegram/bot.format';
 
+const dollars = (value: number) => money(value).replace('+', '');
+
 export function esc(text: string) {
 	return text
 		.replace(/&/g, '&amp;')
@@ -76,6 +78,7 @@ export interface OpenInfo {
 	margin: number;
 	targets: number[];
 	manual?: boolean;
+	note?: string;
 }
 
 export function openMessage(info: OpenInfo) {
@@ -88,9 +91,9 @@ export function openMessage(info: OpenInfo) {
 		table([
 			['Entry', info.market ? `market ~${info.entry}` : `limit ${info.entry}`],
 			['Stop', info.stop, stopDistance(info.entry, info.stop)],
-			['Size', info.qty, `≈ ${money(notional).replace('+', '')}`],
-			['Margin', money(info.margin).replace('+', '')],
-			['Risk', money(info.riskUsd).replace('+', ''), '1R'],
+			['Size', info.qty, `≈ ${dollars(notional)}`],
+			['Margin', dollars(info.margin)],
+			['Risk', dollars(info.riskUsd), '1R'],
 			...info.targets.map((target, index) => [
 				`TP${index + 1}`,
 				target,
@@ -99,7 +102,8 @@ export function openMessage(info: OpenInfo) {
 		]),
 		info.manual
 			? 'WEEX does not allow this coin over the API, the bot does not track it. Open it yourself with these numbers'
-			: ''
+			: '',
+		info.note ? `⚠️ ${esc(info.note)}` : ''
 	]
 		.filter(Boolean)
 		.join('\n');
@@ -111,6 +115,8 @@ export interface FillInfo {
 	entry: number;
 	qty: string;
 	stop: number;
+	/** What the whole trade makes if the stop fires now, with fees */
+	atStop: number;
 	takes: { qty: string; price: number }[];
 }
 
@@ -120,7 +126,12 @@ export function fillMessage(info: FillInfo) {
 		table([
 			['Entry', info.entry],
 			['Size', info.qty],
-			['Stop', info.stop, stopDistance(info.entry, info.stop)],
+			[
+				'Stop',
+				info.stop,
+				stopDistance(info.entry, info.stop),
+				money(info.atStop)
+			],
 			...info.takes.map((take, index) => [
 				`TP${index + 1}`,
 				take.price,
@@ -179,17 +190,79 @@ export interface CloseInfo {
 	riskUsd: number;
 	heldMs: number | null;
 	exact?: boolean;
+	/** How many orders closed it, the exit is their average price */
+	parts?: number;
 }
 
 export function closeMessage(info: CloseInfo) {
 	const icon = info.total >= 0 ? '💰' : '🩸';
+	const about = info.exact ? '' : '~';
+	const exit = [`${about}${info.exit}`];
+	if (info.parts && info.parts > 1) exit.push('average');
 	return [
 		`${header(icon, 'CLOSED', info.side, info.symbol)}  whole position`,
 		table([
-			['Result', money(info.total), `${signed(info.total / info.riskUsd)}R`],
+			[
+				'Result',
+				`${about}${money(info.total)}`,
+				`${signed(info.total / info.riskUsd)}R`
+			],
 			['Entry', info.entry],
-			['Exit', info.exact ? info.exit : `~${info.exit}`],
+			['Exit', ...exit],
 			...(info.heldMs === null ? [] : [['Held', duration(info.heldMs)]])
 		])
 	].join('\n');
+}
+
+/** The author advises 1-3% of the account per trade */
+const MUCH_RISK = 0.1;
+
+interface Trade {
+	side: string;
+	symbol: string;
+}
+
+export function startMessage(info: {
+	dryRun: boolean;
+	paused: boolean;
+	risk: {
+		riskPerTradeUsd: number;
+		riskPerTradePct: number;
+		riskByTopic: Map<number, number>;
+	};
+	open: Trade[];
+	/** Trades of the other mode, paper or live */
+	unwatched: Trade[];
+	balance: number | null;
+	problems: string[];
+}) {
+	const { riskPerTradeUsd, riskPerTradePct, riskByTopic } = info.risk;
+	const balance = info.balance ?? 0;
+	const most = Math.max(
+		riskPerTradePct ? (balance * riskPerTradePct) / 100 : riskPerTradeUsd,
+		...riskByTopic.values()
+	);
+	const names = (trades: Trade[]) =>
+		trades.map(item => `${item.side} ${item.symbol}`).join(', ');
+	const risk = [
+		riskPerTradePct
+			? `${riskPerTradePct}% of the balance`
+			: `$${riskPerTradeUsd}`,
+		...[...riskByTopic].map(([topic, usd]) => `in topic ${topic} $${usd}`)
+	];
+	return [
+		`🔄 Bot started${info.dryRun ? '' : ', LIVE trading'}`,
+		info.balance !== null && `💰 Balance: ${dollars(info.balance)}`,
+		`💵 Risk per trade: ${risk.join(', ')}`,
+		info.open.length && `📈 Open trades: ${names(info.open)}`,
+		info.paused && '⏸ New trades are paused, /resume turns them on',
+		balance > 0 &&
+			most > balance * MUCH_RISK &&
+			`⚠️ One trade can lose ${dollars(most)}, that is ${Math.round((most / balance) * 100)}% of the balance`,
+		info.unwatched.length &&
+			`⚠️ Not watched, opened in ${info.dryRun ? 'live' : 'paper'} mode: ${names(info.unwatched)}`,
+		...info.problems.map(problem => `⚠️ ${problem}`)
+	]
+		.filter(Boolean)
+		.join('\n');
 }

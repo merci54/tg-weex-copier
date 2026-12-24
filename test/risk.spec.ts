@@ -5,6 +5,8 @@ import {
 	settleFromFills,
 	lastExit,
 	breakevenPrice,
+	breakevenStop,
+	isTighter,
 	formatQty,
 	chooseLeverage,
 	marginBudget,
@@ -17,7 +19,7 @@ import {
 	riskAmount,
 	parseTopicRisk,
 	percentQty,
-	takesLeft,
+	numberTakes,
 	cutTakes,
 	takeSplit
 } from '../src/risk/risk';
@@ -57,6 +59,8 @@ describe('positionSize', () => {
 			minQty: 0.001
 		});
 		expect(result.tooSmall).toBe(true);
+		// What the smallest order would lose: 0.001 * (1000 + both fees)
+		expect(result.lossAtStop.toNumber()).toBeCloseTo(1.0952);
 	});
 
 	it('throws when stop equals entry', () => {
@@ -76,6 +80,7 @@ describe('positionSize', () => {
 describe('leverage', () => {
 	it('keeps liquidation behind the stop', () => {
 		expect(maxSafeLeverage(100, 98)).toBe(28);
+		expect(maxSafeLeverage(100, 96.6, 10)).toBeLessThan(10);
 		expect(maxSafeLeverage(100, 90)).toBe(6);
 	});
 
@@ -121,6 +126,21 @@ describe('leverage', () => {
 			freeSlots: 10
 		});
 		expect(result.ok).toBe(false);
+	});
+
+	it('refuses an empty account', () => {
+		const result = chooseLeverage({
+			qty: 1,
+			entry: 100,
+			stop: 95,
+			availableUsd: 0,
+			maxLeverage: 20,
+			maxMarginShare: 1
+		});
+		expect(result).toMatchObject({
+			ok: false,
+			reason: expect.stringMatching(/^Not enough money or/)
+		});
 	});
 
 	it('refuses when margin does not fit', () => {
@@ -192,20 +212,49 @@ describe('takes', () => {
 		expect(takeSplit(3)).toEqual([40, 30, 30]);
 	});
 
+	it('uses the split of the channel when it fits the targets', () => {
+		expect(takeSplit(2, [70, 30])).toEqual([70, 30]);
+		expect(takeSplit(3, [70, 30])).toEqual([40, 30, 30]);
+	});
+
 	it('splits quantity on lot step and keeps the total', () => {
 		const parts = splitQty(556, [40, 30, 20, 10], 1, 1);
-		expect(parts.map(p => p.toNumber())).toEqual([222, 166, 111, 57]);
+		expect(parts.map(p => p.toNumber())).toEqual([222, 167, 111, 56]);
 		expect(parts.reduce((s, p) => s.plus(p), new Decimal(0)).toNumber()).toBe(
 			556
 		);
 	});
 
-	it('merges parts below the minimum size', () => {
-		const parts = splitQty(3, [40, 30, 20, 10], 1, 1);
-		expect(parts.reduce((s, p) => s.plus(p), new Decimal(0)).toNumber()).toBe(
-			3
-		);
-		expect(parts.every(p => p.gte(1))).toBe(true);
+	it('gives every target a lot while there are lots', () => {
+		const split = (qty: number, percents: number[], lot = 1) =>
+			splitQty(qty, percents, lot, lot).map(part => part.toNumber());
+		expect(split(3, [40, 30, 30])).toEqual([1, 1, 1]);
+		expect(split(4, [40, 30, 20, 10])).toEqual([1, 1, 1, 1]);
+		expect(split(3, [40, 30, 20, 10])).toEqual([1, 1, 1, 0]);
+		expect(split(200, [40, 30, 20, 10], 100)).toEqual([100, 100, 0, 0]);
+		expect(split(10, [50, 0, 50])).toEqual([5, 0, 5]);
+	});
+
+	it('keeps the total and the minimum for any size', () => {
+		for (let lots = 1; lots < 400; lots++) {
+			for (const step of [0.001, 0.1, 1, 100]) {
+				const total = new Decimal(lots).mul(step);
+				for (const count of [1, 2, 3, 4, 6]) {
+					const min = new Decimal(step).mul(2);
+					if (total.lt(min)) continue;
+					const parts = splitQty(total, takeSplit(count), step, min);
+					const sum = parts.reduce((s, p) => s.plus(p), new Decimal(0));
+					expect(sum.eq(total)).toBe(true);
+					expect(parts.every(p => p.mod(step).isZero())).toBe(true);
+					expect(parts.every(p => p.isZero() || p.gte(min))).toBe(true);
+					const empty = parts.findIndex(p => p.isZero());
+					expect(empty < 0 || parts.slice(empty).every(p => p.isZero())).toBe(
+						true
+					);
+					if (total.gte(min.mul(count))) expect(empty).toBe(-1);
+				}
+			}
+		}
 	});
 });
 
@@ -274,73 +323,58 @@ describe('parseTopicRisk', () => {
 	});
 });
 
-describe('takesLeft', () => {
-	const orders = [
-		{ id: 1, exchangeOrderId: 'a', price: 110, qty: 40, canceled: false },
-		{ id: 2, exchangeOrderId: 'b', price: 120, qty: 30, canceled: false },
-		{ id: 3, exchangeOrderId: 'c', price: 130, qty: 30, canceled: false }
-	];
+const take = (
+	id: number,
+	price: number,
+	qty: number,
+	state: { canceled?: boolean; done?: boolean } = {}
+) => ({
+	id,
+	exchangeOrderId: String(id),
+	price,
+	qty,
+	canceled: false,
+	done: false,
+	...state
+});
 
-	it('marks nothing done before any fill', () => {
-		expect(takesLeft(orders, 0).map(item => item.done)).toEqual([
-			false,
-			false,
-			false
+describe('numberTakes', () => {
+	it('numbers takes in the order of the signal', () => {
+		const list = numberTakes([take(1, 110, 40), take(2, 120, 30)]);
+		expect(list.map(item => [item.id, item.index])).toEqual([
+			[1, 0],
+			[2, 1]
 		]);
 	});
 
-	it('marks the first take done after its fill', () => {
-		expect(takesLeft(orders, 40).map(item => item.done)).toEqual([
-			true,
-			false,
-			false
+	it('keeps the number of a take that was cut and placed again', () => {
+		const list = numberTakes([
+			take(1, 110, 40, { done: true }),
+			take(2, 120, 25, { canceled: true }),
+			take(3, 130, 30),
+			take(4, 120, 5)
 		]);
-	});
-
-	it('counts a manual close in place of a cancelled take', () => {
-		const list = takesLeft(
-			[{ ...orders[0]!, canceled: true }, orders[1]!, orders[2]!],
-			40
-		);
-		expect(list.map(item => item.done)).toEqual([false, false, false]);
-	});
-
-	it('marks the next take done after it fills too', () => {
-		const list = takesLeft(
-			[{ ...orders[0]!, canceled: true }, orders[1]!, orders[2]!],
-			70
-		);
-		expect(list.map(item => item.done)).toEqual([false, true, false]);
-	});
-
-	it('keeps take numbers when a take was cut and placed again', () => {
-		const list = takesLeft(
-			[
-				orders[0]!,
-				{ ...orders[1]!, qty: 25, canceled: true },
-				orders[2]!,
-				{ id: 4, exchangeOrderId: 'd', price: 120, qty: 5, canceled: false }
-			],
-			65
-		);
-		expect(list.map(item => [item.id, item.index, item.done])).toEqual([
-			[1, 0, true],
-			[2, 1, false],
-			[4, 1, false],
-			[3, 2, false]
+		expect(list.map(item => [item.id, item.index])).toEqual([
+			[1, 0],
+			[2, 1],
+			[4, 1],
+			[3, 2]
 		]);
+		const later = numberTakes([
+			take(1, 110, 5),
+			take(2, 110, 5),
+			take(3, 120, 5)
+		]);
+		expect(later.map(item => item.index)).toEqual([0, 0, 1]);
 	});
 });
 
 describe('cutTakes', () => {
-	const open = takesLeft(
-		[
-			{ id: 1, exchangeOrderId: 'a', price: 110, qty: 40, canceled: false },
-			{ id: 2, exchangeOrderId: 'b', price: 120, qty: 30, canceled: false },
-			{ id: 3, exchangeOrderId: 'c', price: 130, qty: 30, canceled: false }
-		],
-		40
-	);
+	const open = numberTakes([
+		take(1, 110, 40, { done: true }),
+		take(2, 120, 30),
+		take(3, 130, 30)
+	]);
 	const cuts = (rest: number, target: number | null = 2, minQty = 0.1) =>
 		cutTakes(open, target, rest, minQty).map(cut => [
 			cut.id,
@@ -510,6 +544,10 @@ describe('settleFromFills', () => {
 		expect(result!.total.toNumber()).toBe(10);
 	});
 
+	it('has no result for a position without coins', () => {
+		expect(settleFromFills('LONG', [], 0)).toBeNull();
+	});
+
 	it('gives up when fills do not cover the whole position', () => {
 		expect(
 			settleFromFills('LONG', [fill('BUY', 100, 1), fill('SELL', 110, 0.5)], 1)
@@ -529,5 +567,45 @@ describe('percentQty', () => {
 
 	it('never closes more than is left', () => {
 		expect(percentQty(100, 20, 30, true).toNumber()).toBe(20);
+	});
+});
+
+describe('breakevenStop', () => {
+	it('covers both fees when the price is far enough', () => {
+		expect(String(breakevenStop('LONG', 100, 0.0008, 101, 2))).toBe('100.16');
+		expect(String(breakevenStop('SHORT', 100, 0.0008, 99, 2))).toBe('99.84');
+	});
+
+	it('never rounds the fees away', () => {
+		for (const side of ['LONG', 'SHORT'] as const) {
+			const price = side === 'LONG' ? 0.13 : 0.11;
+			const stop = breakevenStop(side, 0.1213, 0.0008, price, 4)!;
+			expect(
+				netPnl(side, 0.1213, stop, 1000, 0.0008).toNumber()
+			).toBeGreaterThanOrEqual(0);
+		}
+	});
+
+	it('takes the bare entry when the price is too close for the fees', () => {
+		expect(String(breakevenStop('LONG', 100, 0.0008, 100.1, 2))).toBe('100');
+		expect(String(breakevenStop('SHORT', 100, 0.0008, 99.9, 2))).toBe('100');
+	});
+
+	it('gives nothing when the price is back past the entry', () => {
+		expect(breakevenStop('LONG', 100, 0.0008, 99.9, 2)).toBeNull();
+		expect(breakevenStop('SHORT', 100, 0.0008, 100.1, 2)).toBeNull();
+	});
+});
+
+describe('isTighter', () => {
+	it('compares stops by the side of the position', () => {
+		expect(isTighter('LONG', 1.06, 1.0016)).toBe(true);
+		expect(isTighter('LONG', 0.9, 1.0016)).toBe(false);
+		expect(isTighter('SHORT', 0.94, 0.9984)).toBe(true);
+		expect(isTighter('SHORT', 1.1, 0.9984)).toBe(false);
+	});
+
+	it('does not call the same stop tighter', () => {
+		expect(isTighter('LONG', '1.0016', 1.0016)).toBe(false);
 	});
 });

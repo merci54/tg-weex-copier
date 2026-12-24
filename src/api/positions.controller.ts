@@ -42,14 +42,18 @@ export class PositionsController {
 	@Post(':id/close')
 	@HttpCode(200)
 	async close(@Param('id', ParseIntPipe) id: number) {
-		await this.lock.run(() => this.trading.close(id, 'closed from API'));
-		return { ok: true };
+		const result = await this.lock.run(() =>
+			this.trading.close(id, 'closed from API')
+		);
+		return { ok: true, result };
 	}
 
 	@Post(':id/breakeven')
 	@HttpCode(200)
 	async breakeven(@Param('id', ParseIntPipe) id: number) {
-		await this.lock.run(() => this.trading.moveStopToBreakeven(id));
-		return { ok: true };
+		const result = await this.lock.run(() =>
+			this.trading.moveStopToBreakeven(id)
+		);
+		return { ok: true, result };
 	}
 }

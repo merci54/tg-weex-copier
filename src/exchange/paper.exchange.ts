@@ -12,11 +12,15 @@ import {
 	EntryOrder,
 	ExchangeClient,
 	ExchangePosition,
+	Fill,
+	LivePosition,
 	OrderState,
-	ProtectOrder
+	ProtectOrder,
+	WaitingOrder
 } from './exchange.types';
 
 interface PaperOrder {
+	clientId?: string;
 	symbol: string;
 	side: Side;
 	type: 'MARKET' | 'LIMIT';
@@ -29,6 +33,7 @@ interface PaperOrder {
 
 interface PaperAlgo {
 	id: string;
+	clientId?: string;
 	symbol: string;
 	side: Side;
 	planType: 'TAKE_PROFIT' | 'STOP_LOSS';
@@ -37,6 +42,8 @@ interface PaperAlgo {
 	active: boolean;
 }
 
+type PaperFill = Fill & { symbol: string };
+
 interface PaperState {
 	balance: number;
 	nextId: number;
@@ -44,6 +51,7 @@ interface PaperState {
 	algos: [string, PaperAlgo][];
 	positions: [string, ExchangePosition][];
 	leverage: [string, number][];
+	fills?: PaperFill[];
 }
 
 export interface PaperOptions {
@@ -56,6 +64,7 @@ type PriceSource = Pick<
 >;
 
 const DEFAULT_FEE = 0.0008;
+const KEEP_FILLS = 1000;
 
 export class PaperExchange implements ExchangeClient {
 	readonly name = 'paper';
@@ -64,12 +73,13 @@ export class PaperExchange implements ExchangeClient {
 	private nextId = 1;
 	private orders = new Map<string, PaperOrder>();
 	private algos = new Map<string, PaperAlgo>();
-	private positions = new Map<string, ExchangePosition>();
+	private held = new Map<string, ExchangePosition>();
 	private leverage = new Map<string, number>();
+	private trades: PaperFill[] = [];
 
 	constructor(
 		private readonly prices: PriceSource,
-		private balance: number,
+		private money: number,
 		options: PaperOptions = {}
 	) {
 		this.stateFile = resolve(
@@ -95,14 +105,15 @@ export class PaperExchange implements ExchangeClient {
 			) {
 				throw new Error('unexpected shape');
 			}
-			this.balance = state.balance;
+			this.money = state.balance;
 			this.nextId = state.nextId;
 			this.orders = new Map(state.orders);
 			this.algos = new Map(state.algos);
-			this.positions = new Map(state.positions);
+			this.held = new Map(state.positions);
 			this.leverage = new Map(state.leverage ?? []);
+			this.trades = state.fills ?? [];
 			this.logger.log(
-				`paper state loaded: balance ${this.balance}, ${this.positions.size} positions`
+				`paper state loaded: balance ${this.money}, ${this.held.size} positions`
 			);
 		} catch (error) {
 			const backup = `${this.stateFile}.corrupt-${Date.now()}`;
@@ -119,12 +130,13 @@ export class PaperExchange implements ExchangeClient {
 
 	private save() {
 		const state: PaperState = {
-			balance: this.balance,
+			balance: this.money,
 			nextId: this.nextId,
 			orders: [...this.orders],
 			algos: [...this.algos],
-			positions: [...this.positions],
-			leverage: [...this.leverage]
+			positions: [...this.held],
+			leverage: [...this.leverage],
+			fills: this.trades.slice(-KEEP_FILLS)
 		};
 		const tmp = `${this.stateFile}.tmp`;
 		mkdirSync(dirname(this.stateFile), { recursive: true });
@@ -169,13 +181,31 @@ export class PaperExchange implements ExchangeClient {
 		}
 	}
 
-	private async chargeFee(symbol: string, price: number, qty: number) {
-		this.balance -= price * qty * (await this.feeRate(symbol));
+	private async trade(
+		orderId: string,
+		symbol: string,
+		positionSide: Side,
+		side: 'BUY' | 'SELL',
+		price: number,
+		qty: number
+	) {
+		const commission = price * qty * (await this.feeRate(symbol));
+		this.money -= commission;
+		this.trades.push({
+			orderId,
+			symbol,
+			positionSide,
+			side,
+			price,
+			qty,
+			commission,
+			time: Date.now()
+		});
 	}
 
-	async availableUsdt() {
+	async balance() {
 		let margin = 0;
-		for (const [key, position] of this.positions) {
+		for (const [key, position] of this.held) {
 			const leverage = this.leverage.get(this.symbolOf(key)) || 1;
 			margin += (position.entryPrice * position.size) / leverage;
 		}
@@ -184,7 +214,7 @@ export class PaperExchange implements ExchangeClient {
 			const leverage = this.leverage.get(order.symbol) || 1;
 			margin += (order.price * order.qty) / leverage;
 		}
-		return this.balance - margin;
+		return { total: this.money, available: this.money - margin };
 	}
 
 	async setLeverage(symbol: string, leverage: number) {
@@ -192,19 +222,27 @@ export class PaperExchange implements ExchangeClient {
 		this.save();
 	}
 
-	private async fill(order: PaperOrder, price: number) {
+	private async fill(id: string, order: PaperOrder, price: number) {
 		order.status = 'FILLED';
 		order.avgPrice = price;
-		await this.chargeFee(order.symbol, price, order.qty);
+		await this.trade(
+			id,
+			order.symbol,
+			order.side,
+			order.side === 'LONG' ? 'BUY' : 'SELL',
+			price,
+			order.qty
+		);
 		const key = this.key(order.symbol, order.side);
-		const current = this.positions.get(key);
+		const current = this.held.get(key);
 		const size = (current?.size ?? 0) + order.qty;
 		const entryPrice = current
 			? (current.entryPrice * current.size + price * order.qty) / size
 			: price;
-		this.positions.set(key, { size, entryPrice });
+		this.held.set(key, { size, entryPrice });
 		const algo: PaperAlgo = {
 			id: this.id(),
+			clientId: `${order.clientId}sl`,
 			symbol: order.symbol,
 			side: order.side,
 			planType: 'STOP_LOSS',
@@ -218,6 +256,7 @@ export class PaperExchange implements ExchangeClient {
 	async placeEntry(order: EntryOrder) {
 		const id = this.id();
 		const paper: PaperOrder = {
+			clientId: order.clientOrderId,
 			symbol: order.symbol,
 			side: order.side,
 			type: order.type,
@@ -230,7 +269,7 @@ export class PaperExchange implements ExchangeClient {
 		if (order.type === 'MARKET') {
 			const price = await this.lastPrice(order.symbol);
 			this.orders.set(id, paper);
-			await this.fill(paper, price);
+			await this.fill(id, paper, price);
 		} else {
 			this.orders.set(id, paper);
 		}
@@ -244,6 +283,7 @@ export class PaperExchange implements ExchangeClient {
 	private addAlgo(planType: PaperAlgo['planType'], order: ProtectOrder) {
 		const algo: PaperAlgo = {
 			id: this.id(),
+			clientId: order.clientOrderId,
 			symbol: order.symbol,
 			side: order.side,
 			planType,
@@ -265,17 +305,24 @@ export class PaperExchange implements ExchangeClient {
 	}
 
 	async findStopLoss(symbol: string, side: Side) {
-		for (const algo of this.algos.values()) {
-			if (
+		const stop = [...this.algos.values()].find(
+			algo =>
 				algo.active &&
 				algo.symbol === symbol &&
 				algo.side === side &&
 				algo.planType === 'STOP_LOSS'
-			) {
-				return algo.id;
-			}
-		}
-		return null;
+		);
+		return stop ? this.waiting(stop) : null;
+	}
+
+	private waiting({ id, clientId, symbol, trigger }: PaperAlgo): WaitingOrder {
+		return { id, clientId: clientId ?? '', symbol, trigger };
+	}
+
+	async waitingOrders() {
+		return [...this.algos.values()]
+			.filter(algo => algo.active)
+			.map(algo => this.waiting(algo));
 	}
 
 	private activeAlgo(orderId: string) {
@@ -329,38 +376,78 @@ export class PaperExchange implements ExchangeClient {
 			const reached =
 				order.side === 'LONG' ? price <= order.price : price >= order.price;
 			if (reached) {
-				await this.fill(order, order.price);
+				await this.fill(orderId, order, order.price);
 				this.save();
 			}
 		}
 		return {
 			status: order.status,
 			executedQty: order.status === 'FILLED' ? order.qty : 0,
-			avgPrice: order.avgPrice
+			avgPrice: order.avgPrice,
+			clientId: order.clientId
 		};
 	}
 
-	private async reduce(symbol: string, side: Side, qty: number, price: number) {
+	async findOrder(symbol: string, clientOrderId: string) {
+		// WEEX keeps a filled take in the history too
+		for (const [id, order] of [...this.orders, ...this.algos]) {
+			if (order.symbol === symbol && order.clientId === clientOrderId)
+				return id;
+		}
+		return null;
+	}
+
+	async fills(symbol: string, since: number) {
+		return this.trades.filter(
+			fill => fill.symbol === symbol && fill.time >= since
+		);
+	}
+
+	private async reduce(
+		orderId: string,
+		symbol: string,
+		side: Side,
+		qty: number,
+		price: number
+	) {
 		const key = this.key(symbol, side);
-		const position = this.positions.get(key);
+		const position = this.held.get(key);
 		if (!position) return;
 		const closed = Math.min(qty, position.size);
 		const diff =
 			side === 'LONG'
 				? price - position.entryPrice
 				: position.entryPrice - price;
-		this.balance += diff * closed;
-		await this.chargeFee(symbol, price, closed);
+		this.money += diff * closed;
+		await this.trade(
+			orderId,
+			symbol,
+			side,
+			side === 'LONG' ? 'SELL' : 'BUY',
+			price,
+			closed
+		);
 		position.size = Number((position.size - closed).toFixed(10));
 		if (position.size <= 0) {
-			this.positions.delete(key);
+			this.held.delete(key);
 			this.deactivate(symbol, side);
 		}
 	}
 
+	async positions() {
+		const open: LivePosition[] = [];
+		for (const key of [...this.held.keys()]) {
+			const symbol = this.symbolOf(key);
+			const side = key.slice(symbol.length + 1) as Side;
+			const position = await this.position(symbol, side);
+			if (position) open.push({ symbol, side, ...position });
+		}
+		return open;
+	}
+
 	async position(symbol: string, side: Side) {
 		const key = this.key(symbol, side);
-		if (!this.positions.has(key)) return null;
+		if (!this.held.has(key)) return null;
 		const price = await this.lastPrice(symbol);
 		const triggered = [...this.algos.values()]
 			.filter(
@@ -376,22 +463,33 @@ export class PaperExchange implements ExchangeClient {
 				a.planType === 'STOP_LOSS' ? -1 : b.planType === 'STOP_LOSS' ? 1 : 0
 			);
 		for (const algo of triggered) {
-			const position = this.positions.get(key);
+			const position = this.held.get(key);
 			if (!position || !algo.active) continue;
 			algo.active = false;
 			const fillPrice =
 				side === 'LONG'
 					? Math.min(algo.trigger, price)
 					: Math.max(algo.trigger, price);
-			await this.reduce(symbol, side, algo.qty ?? position.size, fillPrice);
+			await this.reduce(
+				algo.id,
+				symbol,
+				side,
+				algo.qty ?? position.size,
+				fillPrice
+			);
 		}
 		if (triggered.length) this.save();
-		const position = this.positions.get(key);
+		const position = this.held.get(key);
 		return position ? { ...position } : null;
 	}
 
-	async closePosition(symbol: string, side: Side, qty: string) {
-		const position = this.positions.get(this.key(symbol, side));
+	async closePosition(
+		symbol: string,
+		side: Side,
+		qty: string,
+		clientId?: string
+	) {
+		const position = this.held.get(this.key(symbol, side));
 		if (!position)
 			throw new Error(`paper: no ${side} position on ${symbol} to close`);
 		const amount = Number(qty);
@@ -402,8 +500,20 @@ export class PaperExchange implements ExchangeClient {
 			);
 		}
 		const price = await this.lastPrice(symbol);
-		await this.reduce(symbol, side, amount, price);
 		const id = this.id();
+		// A close whose answer was lost is found by this row
+		this.orders.set(id, {
+			clientId,
+			symbol,
+			side,
+			type: 'MARKET',
+			price: 0,
+			qty: amount,
+			stopPrice: 0,
+			status: 'FILLED',
+			avgPrice: price
+		});
+		await this.reduce(id, symbol, side, amount, price);
 		this.save();
 		return id;
 	}

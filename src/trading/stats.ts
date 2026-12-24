@@ -3,6 +3,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 export interface ChannelStats {
 	id: number;
 	title: string;
+	topic: number | null;
 	signals: number;
 	skipped: number;
 	closed: number;
@@ -61,6 +62,7 @@ export async function channelStats(prisma: PrismaService, dryRun: boolean) {
 		SELECT
 			c.id,
 			c.title,
+			s.topic,
 			count(s.id)::int AS signals,
 			count(s.id) FILTER (WHERE s.status = 'SKIPPED')::int AS skipped,
 			count(p.id) FILTER (WHERE p.status = 'CLOSED')::int AS closed,
@@ -70,7 +72,7 @@ export async function channelStats(prisma: PrismaService, dryRun: boolean) {
 		FROM channels c
 		LEFT JOIN signals s ON s.channel_id = c.id
 		LEFT JOIN positions p ON p.signal_id = s.id AND p.dry_run = ${dryRun}
-		GROUP BY c.id
+		GROUP BY c.id, s.topic
 		ORDER BY pnl_usd DESC
 	`;
 	return rows.map(row => ({

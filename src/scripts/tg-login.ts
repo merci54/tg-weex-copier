@@ -1,7 +1,7 @@
 import 'dotenv/config';
-import { createInterface } from 'node:readline/promises';
 import { TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
+import { createAsk } from './ask';
 
 async function main() {
 	const apiId = Number(process.env.TG_API_ID);
@@ -12,20 +12,21 @@ async function main() {
 		);
 		process.exit(1);
 	}
-	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	const { ask, askHidden, close } = createAsk();
 	const client = new TelegramClient(new StringSession(''), apiId, apiHash, {
 		connectionRetries: 5
 	});
 	await client.start({
-		phoneNumber: () => rl.question('Phone (+7...): '),
-		phoneCode: () => rl.question('Code from Telegram: '),
-		password: () => rl.question('2FA password (empty if none): '),
+		phoneNumber: () => ask('Phone (+7...): '),
+		phoneCode: () => ask('Code from Telegram: '),
+		password: () =>
+			askHidden('2FA password (empty if none, it is not shown): '),
 		onError: error => console.error(error.message)
 	});
-	rl.close();
+	close();
 	const session = client.session.save();
 	console.log(
-		'\nPut this into .env as TG_SESSION (it is a full login, never share it):\n'
+		'\nPut this into .env as TG_SESSION for the bot, or as TG_SESSION_TOOLS for tg:chats and tg:dump (it is a full login, never share it):\n'
 	);
 	console.log(session);
 	await client.disconnect();

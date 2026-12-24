@@ -1,10 +1,11 @@
 import 'dotenv/config';
 import { Api, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
+import { toolSession } from './session';
 
 async function main() {
 	const client = new TelegramClient(
-		new StringSession(process.env.TG_SESSION ?? ''),
+		new StringSession(await toolSession()),
 		Number(process.env.TG_API_ID),
 		process.env.TG_API_HASH ?? '',
 		{ connectionRetries: 3 }

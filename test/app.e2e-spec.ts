@@ -3,7 +3,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
-import { MESSAGE_RECEIVED } from '../src/common/events';
+import { MESSAGE_RECEIVED, MessageReceivedEvent } from '../src/common/events';
 import { EXCHANGE } from '../src/exchange/exchange.types';
 import { PaperExchange } from '../src/exchange/paper.exchange';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -36,6 +36,28 @@ describe('App (e2e)', () => {
 		},
 		100
 	);
+
+	const post = async (
+		messageId: bigint,
+		text: string,
+		more: Partial<MessageReceivedEvent> = {}
+	) => {
+		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
+		const event: MessageReceivedEvent = {
+			rawId: 0,
+			channelId: channel.id,
+			messageId,
+			replyToId: null,
+			topic: null,
+			text,
+			postedAt: new Date(),
+			editedAt: null,
+			previous: null,
+			edited: false,
+			...more
+		};
+		await app.get(EventEmitter2).emitAsync(MESSAGE_RECEIVED, event);
+	};
 
 	beforeAll(async () => {
 		const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
@@ -109,16 +131,10 @@ describe('App (e2e)', () => {
 		const channel = await prisma.channel.create({
 			data: { tgId, title: 'e2e channel' }
 		});
-		const events = app.get(EventEmitter2);
-		await events.emitAsync(MESSAGE_RECEIVED, {
-			channelId: channel.id,
-			messageId: 1n,
-			replyToId: null,
-			topic: null,
-			text: '#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080, 2120',
-			postedAt: new Date(),
-			edited: false
-		});
+		await post(
+			1n,
+			'#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080, 2120'
+		);
 
 		const signal = await prisma.signal.findFirstOrThrow({
 			where: { channelId: channel.id },
@@ -168,52 +184,27 @@ describe('App (e2e)', () => {
 
 	it('skips a duplicate message and a bad signal', async () => {
 		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
-		const events = app.get(EventEmitter2);
-		await events.emitAsync(MESSAGE_RECEIVED, {
-			channelId: channel.id,
-			messageId: 2n,
-			replyToId: null,
-			topic: null,
-			text: '#ETH SHORT\nВход: 2000\nСтоп: 1950\nЦели: 1900',
-			postedAt: new Date(),
-			edited: false
-		});
+		await post(2n, '#ETH SHORT\nВход: 2000\nСтоп: 1950\nЦели: 1900');
 		const bad = await prisma.signal.findFirstOrThrow({
 			where: { channelId: channel.id, messageId: 2n }
 		});
 		expect(bad.status).toBe('SKIPPED');
 		expect(bad.skipReason).toMatch(/wrong side/);
 	});
+
 	it('moves the stop when the channel replies to a signal', async () => {
 		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
-		const events = app.get(EventEmitter2);
-		await events.emitAsync(MESSAGE_RECEIVED, {
-			channelId: channel.id,
-			messageId: 3n,
-			replyToId: null,
-			topic: null,
-			text: '#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080',
-			postedAt: new Date(),
-			edited: false
-		});
-		await events.emitAsync(MESSAGE_RECEIVED, {
-			channelId: channel.id,
-			messageId: 4n,
-			replyToId: 3n,
-			topic: null,
-			text: 'Стоп переношу на 1980',
-			postedAt: new Date(),
-			edited: false
-		});
+		await post(3n, '#ETH LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080');
+		await post(4n, 'Стоп переношу на 1980', { replyToId: 3n });
 		const signal = await prisma.signal.findFirstOrThrow({
 			where: { channelId: channel.id, messageId: 3n },
 			include: { position: true }
 		});
 		expect(Number(signal.position?.stopPrice)).toBe(1980);
 	});
+
 	it('fixes a part and moves the stop when the author says so', async () => {
 		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
-		const events = app.get(EventEmitter2);
 		const monitor = app.get(PositionMonitor);
 		await monitor.tick();
 		const signal = await prisma.signal.findFirstOrThrow({
@@ -227,15 +218,7 @@ describe('App (e2e)', () => {
 		expect(position.status).toBe('OPEN');
 
 		price = 2010;
-		await events.emitAsync(MESSAGE_RECEIVED, {
-			channelId: channel.id,
-			messageId: 5n,
-			replyToId: 3n,
-			topic: null,
-			text: 'Часть фикс и стоп в бу🆗',
-			postedAt: new Date(),
-			edited: false
-		});
+		await post(5n, 'Часть фикс и стоп в бу🆗', { replyToId: 3n });
 		await monitor.tick();
 		position = await prisma.position.findUniqueOrThrow({
 			where: { id: positionId },
@@ -255,26 +238,10 @@ describe('App (e2e)', () => {
 
 	it('keeps a take on the rest when the author fixes less than the take', async () => {
 		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
-		const events = app.get(EventEmitter2);
 		const monitor = app.get(PositionMonitor);
-		const send = (
-			messageId: bigint,
-			replyToId: bigint | null,
-			text: string
-		) =>
-			events.emitAsync(MESSAGE_RECEIVED, {
-				channelId: channel.id,
-				messageId,
-				replyToId,
-				topic: null,
-				text,
-				postedAt: new Date(),
-				edited: false
-			});
 		price = 2000;
-		await send(
+		await post(
 			30n,
-			null,
 			'#AVAX LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040, 2080, 2120'
 		);
 		await monitor.tick();
@@ -298,7 +265,7 @@ describe('App (e2e)', () => {
 		const total = Number(before.qty);
 
 		price = 2010;
-		await send(31n, 30n, 'Фиксирую 25% от изначального');
+		await post(31n, 'Фиксирую 25% от изначального', { replyToId: 30n });
 		await monitor.tick();
 		const cut = await read();
 		expect(Number(cut.remainingQty)).toBeCloseTo(total * 0.75, 2);
@@ -306,9 +273,10 @@ describe('App (e2e)', () => {
 		expect(open.map(order => Number(order.price)).sort()).toEqual([
 			2040, 2080, 2120
 		]);
-		expect(
-			open.reduce((sum, order) => sum + Number(order.qty), 0)
-		).toBeCloseTo(Number(cut.remainingQty), 6);
+		expect(open.reduce((sum, order) => sum + Number(order.qty), 0)).toBeCloseTo(
+			Number(cut.remainingQty),
+			6
+		);
 
 		price = 2040;
 		await monitor.tick();
@@ -330,21 +298,18 @@ describe('App (e2e)', () => {
 
 	it('applies a command for all positions only inside its topic', async () => {
 		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
-		const events = app.get(EventEmitter2);
-		const send = (messageId: bigint, topic: number, text: string) =>
-			events.emitAsync(MESSAGE_RECEIVED, {
-				channelId: channel.id,
-				messageId,
-				replyToId: null,
-				topic,
-				text,
-				postedAt: new Date(),
-				edited: false
-			});
+		const monitor = app.get(PositionMonitor);
 		price = 2000;
-		await send(10n, 2, '#SOL LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040');
-		await send(11n, 110, '#BNB SHORT\nВход: по рынку\nСтоп: 2040\nЦели: 1960');
-		await send(12n, 2, 'Закрываю по всем позициям');
+		await post(10n, '#SOL LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040', {
+			topic: 2
+		});
+		await post(11n, '#BNB SHORT\nВход: по рынку\nСтоп: 2040\nЦели: 1960', {
+			topic: 110
+		});
+		await post(12n, 'Закрываю по всем позициям', { topic: 2 });
+		// The first check finds the entry filled, the second one the close
+		await monitor.tick();
+		await monitor.tick();
 
 		const status = async (messageId: bigint) =>
 			(
@@ -354,7 +319,7 @@ describe('App (e2e)', () => {
 				})
 			).position?.status;
 		expect(await status(10n)).toBe('CLOSED');
-		expect(await status(11n)).toBe('PENDING');
+		expect(await status(11n)).toBe('OPEN');
 		const signal = await prisma.signal.findFirstOrThrow({
 			where: { channelId: channel.id, messageId: 11n },
 			include: { position: true }
@@ -366,11 +331,24 @@ describe('App (e2e)', () => {
 			include: { position: true }
 		});
 		expect(Number(other.position?.riskUsd)).toBe(1);
+
+		const stats = await request(app.getHttpServer())
+			.get('/stats/channels')
+			.set('Authorization', `Bearer ${token}`)
+			.expect(200);
+		const topics = stats.body
+			.filter((row: { id: number }) => row.id === channel.id)
+			.map((row: { topic: number; closed: number }) => [row.topic, row.closed]);
+		expect(topics).toEqual(
+			expect.arrayContaining([
+				[2, 1],
+				[110, 0]
+			])
+		);
 	});
 
 	it('sends a coin WEEX blocks over the API to open by hand', async () => {
 		const channel = await prisma.channel.findUniqueOrThrow({ where: { tgId } });
-		const events = app.get(EventEmitter2);
 		const notifier = app.get(NotifierService);
 		const sent: string[] = [];
 		const spy = jest
@@ -379,14 +357,8 @@ describe('App (e2e)', () => {
 				sent.push(text);
 			});
 		price = 2000;
-		await events.emitAsync(MESSAGE_RECEIVED, {
-			channelId: channel.id,
-			messageId: 20n,
-			replyToId: null,
-			topic: 110,
-			text: '#ENJ LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040',
-			postedAt: new Date(),
-			edited: false
+		await post(20n, '#ENJ LONG\nВход: по рынку\nСтоп: 1960\nЦели: 2040', {
+			topic: 110
 		});
 		spy.mockRestore();
 

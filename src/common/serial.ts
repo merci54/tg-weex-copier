@@ -8,6 +8,11 @@ export class Serial {
 		this.tail = next.catch(() => undefined);
 		return next;
 	}
+
+	/** Resolves when everything asked for so far is done */
+	idle() {
+		return this.tail;
+	}
 }
 
 @Injectable()

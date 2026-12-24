@@ -76,10 +76,65 @@ describe('PaperExchange', () => {
 		price = 94;
 		expect(await exchange.position('XUSDT', 'LONG')).toBeNull();
 		const fees = (100 * 10 + 105 * 4 + 94 * 6) * 0.0008;
-		expect(await exchange.availableUsdt()).toBeCloseTo(
+		expect((await exchange.balance()).available).toBeCloseTo(
 			100 + 4 * 5 - 6 * 6 - fees,
 			8
 		);
+	});
+
+	it('reports fills with the id of the order that made them', async () => {
+		const exchange = create();
+		const id = await exchange.placeEntry(entry());
+		const take = await exchange.placeTakeProfit({
+			symbol: 'XUSDT',
+			side: 'LONG',
+			triggerPrice: '110',
+			qty: '4',
+			clientOrderId: 'tp1'
+		});
+		price = 110;
+		await exchange.positions();
+		const rest = await exchange.closePosition('XUSDT', 'LONG', '6');
+		const fills = await exchange.fills('XUSDT', 0);
+		expect(fills.map(fill => [fill.orderId, fill.side, fill.qty])).toEqual([
+			[id, 'BUY', 10],
+			[take, 'SELL', 4],
+			[rest, 'SELL', 6]
+		]);
+		expect(fills[1]).toMatchObject({ price: 110, positionSide: 'LONG' });
+		expect(fills[1]!.commission).toBeCloseTo(110 * 4 * 0.0008);
+		expect(await exchange.fills('XUSDT', Date.now() + 1000)).toEqual([]);
+	});
+
+	it('finds orders by our own id', async () => {
+		const exchange = create();
+		const id = await exchange.placeEntry(entry());
+		expect(await exchange.findOrder('XUSDT', 'a')).toBe(id);
+		expect(await exchange.findOrder('XUSDT', 'b')).toBeNull();
+		const close = await exchange.closePosition('XUSDT', 'LONG', '1', 'b');
+		expect(await exchange.findOrder('XUSDT', 'b')).toBe(close);
+		const take = await exchange.placeTakeProfit({
+			symbol: 'XUSDT',
+			side: 'LONG',
+			triggerPrice: '110',
+			qty: '4',
+			clientOrderId: 'tp1'
+		});
+		const waiting = await exchange.waitingOrders();
+		expect(waiting).toHaveLength(2);
+		expect(waiting).toContainEqual({
+			id: take,
+			clientId: 'tp1',
+			symbol: 'XUSDT',
+			trigger: 110
+		});
+		expect(await exchange.positions()).toEqual([
+			{ symbol: 'XUSDT', side: 'LONG', size: 9, entryPrice: 100 }
+		]);
+		price = 110;
+		await exchange.positions();
+		expect(await exchange.waitingOrders()).toHaveLength(1);
+		expect(await exchange.findOrder('XUSDT', 'tp1')).toBe(take);
 	});
 
 	it('fills a short stop at the worse of trigger and price', async () => {
@@ -88,7 +143,7 @@ describe('PaperExchange', () => {
 		price = 107;
 		expect(await exchange.position('XUSDT', 'SHORT')).toBeNull();
 		const fees = (100 + 107) * 0.0008;
-		expect(await exchange.availableUsdt()).toBeCloseTo(100 - 7 - fees, 8);
+		expect((await exchange.balance()).available).toBeCloseTo(100 - 7 - fees, 8);
 	});
 
 	it('fills limit short only when price reaches it', async () => {
@@ -126,14 +181,14 @@ describe('PaperExchange', () => {
 		);
 		await exchange.placeEntry(entry('LONG', '1'));
 		await exchange.closePosition('XUSDT', 'LONG', '1');
-		expect(await exchange.availableUsdt()).toBeCloseTo(100 - 0.2, 8);
+		expect((await exchange.balance()).available).toBeCloseTo(100 - 0.2, 8);
 	});
 
 	it('excludes margin of open positions from available balance', async () => {
 		const exchange = create();
 		await exchange.setLeverage('XUSDT', 5);
 		await exchange.placeEntry(entry('LONG', '2'));
-		expect(await exchange.availableUsdt()).toBeCloseTo(
+		expect((await exchange.balance()).available).toBeCloseTo(
 			100 - 200 * 0.0008 - 200 / 5,
 			8
 		);
@@ -154,15 +209,16 @@ describe('PaperExchange', () => {
 		expect(existsSync(file)).toBe(true);
 
 		const second = create(999);
-		expect(await second.availableUsdt()).toBeCloseTo(
-			await first.availableUsdt(),
+		expect((await second.balance()).available).toBeCloseTo(
+			(await first.balance()).available,
 			8
 		);
-		expect(await second.findStopLoss('XUSDT', 'LONG')).toBe(stop);
+		expect(await second.findStopLoss('XUSDT', 'LONG')).toEqual(stop);
 		expect(await second.order('XUSDT', id)).toEqual({
 			status: 'FILLED',
 			executedQty: 2,
-			avgPrice: 100
+			avgPrice: 100,
+			clientId: 'a'
 		});
 		price = 111;
 		expect((await second.position('XUSDT', 'LONG'))?.size).toBe(1);
@@ -189,9 +245,9 @@ describe('PaperExchange', () => {
 			stopPrice: '85',
 			clientOrderId: 'l'
 		});
-		expect(await exchange.availableUsdt()).toBeCloseTo(100 - 180 / 4, 8);
+		expect((await exchange.balance()).available).toBeCloseTo(100 - 180 / 4, 8);
 		await exchange.cancelOrder('XUSDT', id);
-		expect(await exchange.availableUsdt()).toBeCloseTo(100, 8);
+		expect((await exchange.balance()).available).toBeCloseTo(100, 8);
 	});
 
 	it('rejects cancelling an order that is not open', async () => {
@@ -206,7 +262,7 @@ describe('PaperExchange', () => {
 	it('rejects moving or cancelling unknown and inactive stops', async () => {
 		const exchange = create();
 		await exchange.placeEntry(entry('LONG', '1'));
-		const stop = (await exchange.findStopLoss('XUSDT', 'LONG'))!;
+		const { id: stop } = (await exchange.findStopLoss('XUSDT', 'LONG'))!;
 		await exchange.moveStop(stop, '96');
 		await expect(exchange.moveStop('nope', '96')).rejects.toThrow(/unknown/);
 		await expect(exchange.cancelAlgo('nope')).rejects.toThrow(/unknown/);
@@ -249,7 +305,7 @@ describe('PaperExchange', () => {
 	it('starts fresh when the state file is corrupt', async () => {
 		writeFileSync(file, '{oops');
 		const exchange = create(50);
-		expect(await exchange.availableUsdt()).toBe(50);
+		expect(await exchange.balance()).toEqual({ total: 50, available: 50 });
 		expect(await exchange.position('XUSDT', 'LONG')).toBeNull();
 	});
 });

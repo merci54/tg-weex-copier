@@ -5,20 +5,24 @@ import {
 	OnApplicationBootstrap,
 	OnApplicationShutdown
 } from '@nestjs/common';
+import { reason } from '../common/reason';
 import { AppConfig } from '../config/app.config';
 import { EXCHANGE, type ExchangeClient } from '../exchange/exchange.types';
 import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from '../signals/settings.service';
 import { channelStats, periodStats } from '../trading/stats';
+import { ACTIVE_STATUSES } from '../trading/trading.constants';
 import { TradingService } from '../trading/trading.service';
-import { BotApi } from './bot.api';
+import { BotApi, BotError } from './bot.api';
+import { NotifierService } from './notifier.service';
 import { TelegramService } from './telegram.service';
 import {
 	formatChannels,
 	formatLast,
 	formatOpen,
 	formatStatus,
-	formatSummary
+	formatSummary,
+	timeZone
 } from './bot.format';
 
 interface Update {
@@ -54,7 +58,8 @@ const COMMANDS = [
 	{ command: 'resume', description: 'Снова открывать сделки' }
 ];
 
-const ACTIVE = ['PENDING', 'OPEN', 'TP1_HIT'] as const;
+/** Conflicts in a row before the owner hears about a second copy */
+const CONFLICTS = 3;
 
 export function commandOf(text: string): Command | null {
 	const trimmed = text.trim();
@@ -87,7 +92,8 @@ export class BotService
 		private readonly telegram: TelegramService,
 		private readonly settings: SettingsService,
 		private readonly trading: TradingService,
-		@Inject(EXCHANGE) private readonly exchange: ExchangeClient
+		@Inject(EXCHANGE) private readonly exchange: ExchangeClient,
+		private readonly notifier: NotifierService
 	) {}
 
 	onApplicationBootstrap() {
@@ -107,14 +113,13 @@ export class BotService
 				this.logger.log(`Bot @${me.username} is on`);
 				break;
 			} catch (error) {
-				this.logger.error(
-					`Bot is off (try ${attempt}): ${(error as Error).message}`
-				);
+				this.logger.error(`Bot is off (try ${attempt}): ${reason(error)}`);
 				await new Promise(resolve =>
 					setTimeout(resolve, Math.min(60_000, attempt * 5000))
 				);
 			}
 		}
+		let taken = 0;
 		while (!this.abort.signal.aborted) {
 			try {
 				const updates = await this.bot.call<Update[]>(
@@ -122,13 +127,23 @@ export class BotService
 					{ offset: this.offset, timeout: 30, allowed_updates: ['message'] },
 					this.abort.signal
 				);
+				taken = 0;
 				for (const update of updates) {
 					this.offset = update.update_id + 1;
 					if (update.message) await this.handle(update.message);
 				}
 			} catch (error) {
 				if (this.abort.signal.aborted) return;
-				this.logger.warn(`Bot poll failed: ${(error as Error).message}`);
+				this.logger.warn(`Bot poll failed: ${reason(error)}`);
+				// One conflict is normal right after a restart
+				const conflict = error instanceof BotError && error.code === 409;
+				taken = conflict ? taken + 1 : 0;
+				if (taken === CONFLICTS) {
+					await this.notifier.alert(
+						'bot',
+						'⚠️ Another copy of the bot runs with the same TG_BOT_TOKEN and takes the commands. Two copies would also trade twice, stop one of them'
+					);
+				}
 				await new Promise(resolve => setTimeout(resolve, 5000));
 			}
 		}
@@ -149,9 +164,9 @@ export class BotService
 				reply_markup: KEYBOARD
 			});
 		} catch (error) {
-			this.logger.warn(`Bot ${command} failed: ${(error as Error).message}`);
+			this.logger.warn(`Bot ${command} failed: ${reason(error)}`);
 			await this.bot
-				.send(String(message.chat.id), `Ошибка: ${(error as Error).message}`)
+				.send(String(message.chat.id), `Ошибка: ${reason(error)}`)
 				.catch(() => undefined);
 		}
 	}
@@ -173,17 +188,25 @@ export class BotService
 			case 'status':
 				return this.status();
 			case 'pause':
-				await this.settings.setPaused(true);
-				return '⏸ Пауза: новые сделки не открываются, открытые ведутся дальше';
+				return this.pause();
 			case 'resume':
 				await this.settings.setPaused(false);
 				return '▶️ Торговля снова включена';
 		}
 	}
 
+	private async pause() {
+		await this.settings.setPaused(true);
+		const text =
+			'⏸ Пауза: новые сделки не открываются, открытые ведутся дальше';
+		const limits = await this.trading.waitingLimits();
+		if (!limits.length) return text;
+		return `${text}\n⚠️ Уже стоят лимитки: ${limits.join(', ')}. Они ещё могут сработать, если они не нужны, отмени их на WEEX`;
+	}
+
 	private async open() {
 		const positions = await this.prisma.position.findMany({
-			where: { status: { in: [...ACTIVE] }, dryRun: this.config.dryRun },
+			where: { status: { in: ACTIVE_STATUSES }, dryRun: this.config.dryRun },
 			include: { signal: true },
 			orderBy: { id: 'asc' }
 		});
@@ -209,6 +232,7 @@ export class BotService
 					remainingQty: Number(item.remainingQty),
 					riskUsd: Number(item.riskUsd),
 					price: prices.get(item.symbol) ?? null,
+					realizedUsd: Number(item.pnlUsd ?? 0),
 					openedAt: item.openedAt
 				};
 			})
@@ -224,7 +248,7 @@ export class BotService
 			channelStats(this.prisma, this.config.dryRun)
 		]);
 		return [
-			formatSummary('📅 Сегодня', today),
+			formatSummary(`📅 Сегодня с 00:00, ${timeZone()}`, today),
 			formatSummary('🗓 7 дней', last7),
 			formatSummary('📊 Всё время', all),
 			formatChannels(channels)
@@ -257,9 +281,10 @@ export class BotService
 			paused: await this.settings.isPaused(),
 			exchange: this.exchange.name,
 			telegram: this.telegram.connected,
-			balance: await this.exchange.availableUsdt().catch(() => null),
+			problems: this.telegram.problems,
+			balance: await this.exchange.balance().catch(() => null),
 			open: await this.prisma.position.count({
-				where: { status: { in: [...ACTIVE] }, dryRun: this.config.dryRun }
+				where: { status: { in: ACTIVE_STATUSES }, dryRun: this.config.dryRun }
 			}),
 			maxOpen: risk.maxOpenPositions,
 			riskUsd: risk.riskPerTradeUsd,

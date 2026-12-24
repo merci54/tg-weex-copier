@@ -25,7 +25,7 @@ export function formatChannels(rows: ChannelStats[]) {
 		'📡 По каналам',
 		...rows.map(
 			row =>
-				`${row.title}: сигналов ${row.signals}, пропущено ${row.skipped}, закрыто ${row.closed}, винрейт ${percent(row.winRate)}, PnL ${money(row.pnl_usd)}`
+				`${row.title}${row.topic ? `, ветка ${row.topic}` : ''}: сигналов ${row.signals}, пропущено ${row.skipped}, закрыто ${row.closed}, винрейт ${percent(row.winRate)}, PnL ${money(row.pnl_usd)}`
 		)
 	].join('\n');
 }
@@ -42,6 +42,8 @@ export interface OpenItem {
 	remainingQty: number;
 	riskUsd: number;
 	price: number | null;
+	/** Result of the parts closed so far */
+	realizedUsd: number;
 	openedAt: Date | null;
 }
 
@@ -67,14 +69,29 @@ export function formatOpen(items: OpenItem[]) {
 			const pnl = unrealized(item);
 			const left =
 				item.qty > 0 ? Math.round((item.remainingQty / item.qty) * 100) : 0;
+			const taken = item.realizedUsd
+				? `, зафиксировано ${money(item.realizedUsd)}`
+				: '';
 			return [
 				'',
 				`${item.side} ${item.symbol} x${item.leverage} · ${STATUS[item.status] ?? item.status}`,
 				`Вход ${item.entry ?? '—'}, стоп ${item.stop}, сейчас ${item.price ?? '—'}`,
-				`Риск $${item.riskUsd.toFixed(2)}, осталось ${left}%${pnl === null ? '' : `, PnL ${money(pnl)} (${(pnl / item.riskUsd).toFixed(2)}R)`}`
+				`Риск $${item.riskUsd.toFixed(2)}, осталось ${left}%${pnl === null ? '' : `, PnL ${money(pnl)} (${(pnl / item.riskUsd).toFixed(2)}R)`}${taken}`
 			].join('\n');
 		})
 	].join('\n');
+}
+
+/** The zone from TZ, or the one of the server */
+export const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+function localTime(date: Date) {
+	return date.toLocaleString('ru-RU', {
+		day: '2-digit',
+		month: '2-digit',
+		hour: '2-digit',
+		minute: '2-digit'
+	});
 }
 
 export interface ClosedItem {
@@ -88,10 +105,10 @@ export interface ClosedItem {
 export function formatLast(items: ClosedItem[]) {
 	if (!items.length) return '📜 Закрытых сделок пока нет';
 	return [
-		'📜 Последние сделки',
+		`📜 Последние сделки, время ${timeZone()}`,
 		...items.map(
 			item =>
-				`${item.pnl > 0 ? '✅' : '❌'} ${item.side} ${item.symbol}: ${money(item.pnl)} (${item.r.toFixed(2)}R)${item.closedAt ? `, ${item.closedAt.toISOString().slice(5, 16).replace('T', ' ')}` : ''}`
+				`${item.pnl > 0 ? '✅' : '❌'} ${item.side} ${item.symbol}: ${money(item.pnl)} (${item.r.toFixed(2)}R)${item.closedAt ? `, ${localTime(item.closedAt)}` : ''}`
 		)
 	].join('\n');
 }
@@ -101,7 +118,8 @@ export interface StatusInfo {
 	paused: boolean;
 	exchange: string;
 	telegram: boolean;
-	balance: number | null;
+	problems?: string[];
+	balance: { total: number; available: number } | null;
 	open: number;
 	maxOpen: number;
 	riskUsd: number;
@@ -118,7 +136,8 @@ export function formatStatus(info: StatusInfo) {
 		`Режим: ${info.dryRun ? '🧪 бумажный' : '💰 реальный'} (${info.exchange})`,
 		`Торговля: ${info.paused ? '⏸ на паузе' : '▶️ включена'}`,
 		`Telegram: ${info.telegram ? 'подключён' : 'не подключён'}`,
-		`Баланс: ${info.balance === null ? '—' : `$${info.balance.toFixed(2)}`}`,
+		...(info.problems ?? []).map(problem => `⚠️ ${problem}`),
+		`Баланс: ${info.balance ? `$${info.balance.total.toFixed(2)}, свободно $${info.balance.available.toFixed(2)}` : '—'}`,
 		`Открыто ${info.open} из ${info.maxOpen}`,
 		`Риск на сделку: ${info.riskPct > 0 ? `${info.riskPct}% баланса` : `$${info.riskUsd}`}, плечо до x${info.maxLeverage}`,
 		...(info.riskByTopic ?? []).map(

@@ -5,18 +5,24 @@ import { PrismaService } from '../prisma/prisma.service';
 export class SettingsService {
 	constructor(private readonly prisma: PrismaService) {}
 
-	async isPaused() {
-		const row = await this.prisma.setting.findUnique({
-			where: { key: 'paused' }
+	async get(key: string) {
+		const row = await this.prisma.setting.findUnique({ where: { key } });
+		return row?.value ?? null;
+	}
+
+	async set(key: string, value: string) {
+		await this.prisma.setting.upsert({
+			where: { key },
+			update: { value },
+			create: { key, value }
 		});
-		return row?.value === 'true';
+	}
+
+	async isPaused() {
+		return (await this.get('paused')) === 'true';
 	}
 
 	async setPaused(paused: boolean) {
-		await this.prisma.setting.upsert({
-			where: { key: 'paused' },
-			update: { value: String(paused) },
-			create: { key: 'paused', value: String(paused) }
-		});
+		await this.set('paused', String(paused));
 	}
 }

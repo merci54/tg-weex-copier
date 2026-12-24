@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { combine } from '../ai/ai.result';
+import { combine, describeUpdate } from '../ai/ai.result';
 import { ClaudeReader } from '../ai/claude.reader';
 import { parseMessage } from '../parser/signal.parser';
 import type { ParseResult } from '../parser/signal.types';
@@ -18,7 +18,7 @@ function short(result: ParseResult) {
 		return `${result.side} ${result.symbol} entry=${result.entry ?? 'market'} stop=${result.stop} tp=${result.targets.join(',')}`;
 	}
 	if (result.kind === 'update') {
-		return `${result.action} ${result.symbol ?? ''} ${result.price ?? ''}${result.all ? ' all' : ''}`.trim();
+		return `${result.symbol ?? ''} ${describeUpdate(result)}`.trim();
 	}
 	return `none (${result.reason})`;
 }

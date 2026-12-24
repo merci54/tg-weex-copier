@@ -21,10 +21,30 @@ const NUMERIC = [
 	'POSITION_POLL_SEC'
 ];
 
+/** With a 0 in one of these the bot skips every new signal */
+const LIMITS = [
+	'MAX_OPEN_POSITIONS',
+	'DAILY_LOSS_LIMIT_USD',
+	'MAX_MARGIN_SHARE',
+	'MAX_SIGNAL_AGE_MIN',
+	'MAX_STOP_DISTANCE_PCT'
+];
+
+/** Outside of these a percent was taken for a share or ms for seconds */
+const RANGES: [string, number, number][] = [
+	['FEE_RATE', 0, 0.005],
+	['MAX_MARGIN_SHARE', 0, 1],
+	['MAX_LEVERAGE', 1, 1000],
+	['POSITION_POLL_SEC', 2, 60]
+];
+
 export function validateEnv(env: Record<string, unknown>) {
 	const missing = REQUIRED.filter(key => !env[key]);
 	if (missing.length) {
 		throw new Error(`Missing env: ${missing.join(', ')}`);
+	}
+	if (!['true', 'false', '', undefined].includes(env['DRY_RUN'] as string)) {
+		throw new Error(`DRY_RUN must be true or false, not "${env['DRY_RUN']}"`);
 	}
 	if (
 		env['DRY_RUN'] === 'false' &&
@@ -37,6 +57,17 @@ export function validateEnv(env: Record<string, unknown>) {
 		throw new Error(
 			'DRY_RUN=false needs WEEX_API_KEY, WEEX_API_SECRET, WEEX_API_PASSPHRASE'
 		);
+	}
+	if (env['DRY_RUN'] === 'false' && !env['WEEX_BASE_URL']) {
+		throw new Error(
+			'DRY_RUN=false needs WEEX_BASE_URL, without it orders go to the demo'
+		);
+	}
+	const example = ['JWT_SECRET', 'ADMIN_PASSWORD'].filter(
+		key => env[key] === 'change-me'
+	);
+	if (env['DRY_RUN'] === 'false' && example.length) {
+		throw new Error(`Set your own ${example.join(' and ')} for live trading`);
 	}
 	const bad = NUMERIC.filter(key => {
 		const raw = env[key];
@@ -53,8 +84,10 @@ export function validateEnv(env: Record<string, unknown>) {
 	) {
 		throw new Error('RISK_BY_TOPIC must look like 110:8,86:5');
 	}
-	if (env['MAX_LEVERAGE'] !== undefined && Number(env['MAX_LEVERAGE']) < 1) {
-		throw new Error('MAX_LEVERAGE must be at least 1');
+	for (const [key, min, max] of RANGES) {
+		if (env[key] && (Number(env[key]) < min || Number(env[key]) > max)) {
+			throw new Error(`${key} must be from ${min} to ${max}`);
+		}
 	}
 	return env;
 }
@@ -64,7 +97,7 @@ export class AppConfig {
 	constructor(private readonly config: ConfigService) {}
 
 	private str(key: string, fallback = '') {
-		return this.config.get<string>(key) ?? fallback;
+		return this.config.get<string>(key) || fallback;
 	}
 
 	private num(key: string, fallback: number) {
@@ -147,6 +180,11 @@ export class AppConfig {
 			maxStopDistancePct: this.num('MAX_STOP_DISTANCE_PCT', 15),
 			paperBalanceUsd: this.num('PAPER_BALANCE_USD', 100)
 		};
+	}
+
+	/** Not a reason to stop: the open trades still need the bot */
+	get zeroLimits() {
+		return LIMITS.filter(key => this.num(key, 1) === 0);
 	}
 
 	get positionPollMs() {

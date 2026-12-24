@@ -5,5 +5,6 @@
 	"transform": { "^.+\\.ts$": "ts-jest" },
 	"moduleNameMapper": { "^(\\.{1,2}/.*)\\.js$": "$1" },
 	"testEnvironment": "node",
+	"globalSetup": "<rootDir>/test/e2e-setup.ts",
 	"setupFiles": ["dotenv/config", "<rootDir>/test/e2e-env.ts"]
 }

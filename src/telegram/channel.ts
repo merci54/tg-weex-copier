@@ -30,6 +30,16 @@ export function needsDialogs(targets: ChannelTarget[]) {
 	return targets.some(target => typeof target.peer === 'number');
 }
 
+/** Topics whose own risk does not work, posts of a whole forum have no topic */
+export function unreadTopics(channels: string[], risks: Map<number, number>) {
+	const read = channels.map(parseChannel);
+	const whole = read.filter(item => item.topic === null);
+	const topics = read
+		.filter(item => !whole.some(({ peer }) => peer === item.peer))
+		.map(item => item.topic);
+	return [...risks.keys()].filter(topic => !topics.includes(topic));
+}
+
 export function topicOf(replyTo: ReplyHeader | null | undefined) {
 	if (!replyTo || replyTo.className !== 'MessageReplyHeader') return 1;
 	if (!replyTo.forumTopic) return 1;

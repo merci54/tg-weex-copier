@@ -7,6 +7,8 @@ export interface SymbolInfo {
 	pricePrecision: number;
 	quantityPrecision: number;
 	minQty: number;
+	/** The biggest order and position WEEX allows, if it says so */
+	maxQty?: number;
 	maxLeverage: number;
 	takerFee: number;
 }
@@ -14,6 +16,25 @@ export interface SymbolInfo {
 export interface ExchangePosition {
 	size: number;
 	entryPrice: number;
+}
+
+export interface LivePosition extends ExchangePosition {
+	symbol: string;
+	side: Side;
+}
+
+/** In USDT, the margin of open trades is not available */
+export interface Balance {
+	total: number;
+	available: number;
+}
+
+/** A stop or a take that waits on the exchange */
+export interface WaitingOrder {
+	id: string;
+	clientId: string;
+	symbol: string;
+	trigger: number;
 }
 
 export interface OrderState {
@@ -27,6 +48,8 @@ export interface OrderState {
 		| string;
 	executedQty: number;
 	avgPrice: number;
+	/** Our own id of the order */
+	clientId?: string;
 }
 
 export interface Fill {
@@ -63,19 +86,22 @@ export interface ExchangeClient {
 	whyNotTradable?(symbol: string): Promise<string | null>;
 	manualInfo?(symbol: string): Promise<SymbolInfo | null>;
 	lastPrice(symbol: string): Promise<number>;
-	availableUsdt(): Promise<number>;
+	balance(): Promise<Balance>;
 	setLeverage(symbol: string, leverage: number): Promise<void>;
 	placeEntry(order: EntryOrder): Promise<string>;
 	placeTakeProfit(order: ProtectOrder): Promise<string>;
 	placeStopLoss(order: ProtectOrder): Promise<string>;
-	findStopLoss(symbol: string, side: Side): Promise<string | null>;
+	findStopLoss(symbol: string, side: Side): Promise<WaitingOrder | null>;
+	waitingOrders(): Promise<WaitingOrder[]>;
 	moveStop(orderId: string, triggerPrice: string): Promise<void>;
 	cancelOrder(symbol: string, orderId: string): Promise<void>;
 	cancelAlgo(orderId: string): Promise<void>;
 	cancelProtectOrders(symbol: string, side: Side): Promise<void>;
 	order(symbol: string, orderId: string): Promise<OrderState>;
+	findOrder(symbol: string, clientOrderId: string): Promise<string | null>;
+	positions(): Promise<LivePosition[]>;
 	position(symbol: string, side: Side): Promise<ExchangePosition | null>;
-	fills?(symbol: string, since: number): Promise<Fill[]>;
+	fills(symbol: string, since: number): Promise<Fill[]>;
 	closePosition(
 		symbol: string,
 		side: Side,

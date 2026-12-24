@@ -3,7 +3,8 @@ node_modules/
 # собранный код
 dist/
 # секреты: НИКОГДА не в git
-.env
+.env*
+!.env.example
 # служебные файлы Mac
 .DS_Store
 

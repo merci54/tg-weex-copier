@@ -52,7 +52,9 @@ export function positionSize(input: SizeInput) {
 		input.qtyStep
 	);
 	if (qty.lt(input.minQty)) {
-		return { qty: new Decimal(0), lossAtStop: new Decimal(0), tooSmall: true };
+		// What the smallest order would lose
+		const lossAtStop = lossPerUnit.mul(input.minQty);
+		return { qty: new Decimal(0), lossAtStop, tooSmall: true };
 	}
 	return { qty, lossAtStop: qty.mul(lossPerUnit), tooSmall: false };
 }
@@ -64,6 +66,7 @@ export interface LeverageInput {
 	availableUsd: Num;
 	maxMarginShare: Num;
 	maxLeverage: number;
+	coinMaxLeverage?: number;
 	freeSlots?: number;
 }
 
@@ -77,11 +80,17 @@ export function marginBudget(
 	return Decimal.min(available.mul(maxMarginShare), perSlot);
 }
 
-export function maxSafeLeverage(entry: Num, stop: Num) {
+/** Coins with a low leverage cap are liquidated earlier */
+export function maxSafeLeverage(
+	entry: Num,
+	stop: Num,
+	coinMaxLeverage = Infinity
+) {
 	const stopPct = new Decimal(entry).minus(stop).abs().div(entry);
+	const maintenance = Decimal.max(MAINTENANCE_MARGIN, 0.5 / coinMaxLeverage);
 	return Math.floor(
 		new Decimal(1)
-			.div(stopPct.mul(LIQUIDATION_BUFFER).plus(MAINTENANCE_MARGIN))
+			.div(stopPct.mul(LIQUIDATION_BUFFER).plus(maintenance))
 			.toNumber()
 	);
 }
@@ -95,7 +104,7 @@ export function chooseLeverage(input: LeverageInput) {
 	);
 	const limit = Math.min(
 		input.maxLeverage,
-		maxSafeLeverage(input.entry, input.stop)
+		maxSafeLeverage(input.entry, input.stop, input.coinMaxLeverage)
 	);
 	if (budget.lte(0) || limit < 1) {
 		return {
@@ -128,26 +137,24 @@ export function takeSplit(targets: number, custom?: number[] | null) {
 	return [...head, ...Array.from({ length: targets - 3 }, () => rest)];
 }
 
+/** Every target gets at least the minimum lot while there is enough for it */
 export function splitQty(qty: Num, percents: number[], step: Num, minQty: Num) {
 	const total = new Decimal(qty);
-	const parts = percents.map(pct => roundDown(total.mul(pct).div(100), step));
-	const used = parts
-		.slice(0, -1)
-		.reduce((sum, part) => sum.plus(part), new Decimal(0));
-	parts[parts.length - 1] = total.minus(used);
-	const merged: Decimal[] = [];
-	for (const part of parts) {
-		if (part.lt(minQty) && merged.length) {
-			merged[merged.length - 1] = merged[merged.length - 1]!.plus(part);
-		} else {
-			merged.push(part);
-		}
-	}
-	if (merged.length > 1 && merged[0]!.lt(minQty)) {
-		merged[1] = merged[1]!.plus(merged[0]!);
-		merged.shift();
-	}
-	return merged;
+	const min = new Decimal(minQty).toNearest(step, Decimal.ROUND_UP);
+	let left = total;
+	let share = 0;
+	return percents.map((percent, index) => {
+		share += percent;
+		const later = percents.slice(index + 1).filter(value => value > 0).length;
+		if (percent <= 0) return new Decimal(0);
+		const closed = total.minus(left);
+		const want = total.mul(share).div(100).toNearest(step).minus(closed);
+		const most = Decimal.max(left.minus(min.mul(later)), min);
+		let part = Decimal.min(Decimal.max(want, min), most, left);
+		if (!later || left.minus(part).lt(min)) part = left;
+		left = left.minus(part);
+		return part;
+	});
 }
 
 export function percentQty(
@@ -199,6 +206,27 @@ export function breakevenPrice(
 		: e.mul(new Decimal(1).minus(buffer));
 }
 
+/** Is stop `a` closer to profit than stop `b` */
+export function isTighter(side: 'LONG' | 'SHORT', a: Num, b: Num) {
+	return side === 'LONG' ? new Decimal(a).gt(b) : new Decimal(a).lt(b);
+}
+
+/** Breakeven with fees, the bare entry when the price is too close, else null */
+export function breakevenStop(
+	side: 'LONG' | 'SHORT',
+	entry: Num,
+	feeRate: Num,
+	price: Num,
+	precision: number
+) {
+	const towardProfit = side === 'LONG' ? Decimal.ROUND_UP : Decimal.ROUND_DOWN;
+	for (const value of [breakevenPrice(side, entry, feeRate), entry]) {
+		const stop = new Decimal(value).toDecimalPlaces(precision, towardProfit);
+		if (isTighter(side, price, stop)) return stop;
+	}
+	return null;
+}
+
 export function parseTopicRisk(raw: string) {
 	const map = new Map<number, number>();
 	for (const part of raw.split(',')) {
@@ -237,26 +265,52 @@ export interface FillLike {
 	time?: number;
 }
 
+/** Fills of one position: those that opened it and those that closed it */
+function splitFills(side: 'LONG' | 'SHORT', fills: FillLike[]) {
+	const openSide = side === 'LONG' ? 'BUY' : 'SELL';
+	const mine = fills.filter(
+		fill => !fill.positionSide || fill.positionSide === side
+	);
+	return {
+		opens: mine.filter(fill => fill.side === openSide),
+		closes: mine.filter(fill => fill.side !== openSide)
+	};
+}
+
+const sum = (list: FillLike[], pick: (fill: FillLike) => Num) =>
+	list.reduce((total, fill) => total.plus(pick(fill)), new Decimal(0));
+
+export function openedQty(side: 'LONG' | 'SHORT', fills: FillLike[]) {
+	return sum(splitFills(side, fills).opens, fill => fill.qty);
+}
+
+const near = (a: Decimal, want: Decimal) =>
+	a.minus(want).abs().lte(want.mul(0.01));
+
+/** All that was bought since the entry is sold, by the bot or by hand */
+export function isFlat(side: 'LONG' | 'SHORT', fills: FillLike[]) {
+	const { opens, closes } = splitFills(side, fills);
+	const bought = sum(opens, fill => fill.qty);
+	return (
+		bought.gt(0) &&
+		near(
+			sum(closes, fill => fill.qty),
+			bought
+		)
+	);
+}
+
 export function settleFromFills(
 	side: 'LONG' | 'SHORT',
 	fills: FillLike[],
 	qty: Num,
 	closed: Num = qty
 ) {
-	const openSide = side === 'LONG' ? 'BUY' : 'SELL';
-	const mine = fills.filter(
-		fill => !fill.positionSide || fill.positionSide === side
-	);
-	const sum = (list: FillLike[], pick: (fill: FillLike) => Num) =>
-		list.reduce((total, fill) => total.plus(pick(fill)), new Decimal(0));
 	const vwap = (list: FillLike[], size: Decimal) =>
 		sum(list, fill => new Decimal(fill.price).mul(fill.qty)).div(size);
-	const opens = mine.filter(fill => fill.side === openSide);
-	const closes = mine.filter(fill => fill.side !== openSide);
+	const { opens, closes } = splitFills(side, fills);
 	const openQty = sum(opens, fill => fill.qty);
 	const closeQty = sum(closes, fill => fill.qty);
-	const near = (a: Decimal, want: Decimal) =>
-		a.minus(want).abs().lte(want.mul(0.01));
 	const want = new Decimal(qty);
 	const shut = new Decimal(closed);
 	if (want.lte(0) || shut.lte(0)) return null;
@@ -271,11 +325,9 @@ export function settleFromFills(
 }
 
 export function lastExit(side: 'LONG' | 'SHORT', fills: FillLike[], size: Num) {
-	const openSide = side === 'LONG' ? 'BUY' : 'SELL';
-	const closes = fills
-		.filter(fill => !fill.positionSide || fill.positionSide === side)
-		.filter(fill => fill.side !== openSide)
-		.sort((a, b) => (b.time ?? 0) - (a.time ?? 0));
+	const closes = splitFills(side, fills).closes.sort(
+		(a, b) => (b.time ?? 0) - (a.time ?? 0)
+	);
 	let left = new Decimal(size);
 	let notional = new Decimal(0);
 	let taken = new Decimal(0);
@@ -295,26 +347,21 @@ export interface TakeOrder {
 	price: Num | null;
 	qty: Num;
 	canceled: boolean;
+	done: boolean;
 }
 
-export function takesLeft(orders: TakeOrder[], filled: Num) {
+/** A take that was cut and placed again keeps its number */
+export function numberTakes(orders: TakeOrder[]) {
 	const prices: string[] = [];
 	const numbered = orders.map(order => {
 		const price = new Decimal(order.price ?? 0).toString();
 		if (!prices.includes(price)) prices.push(price);
 		return { ...order, index: prices.indexOf(price) };
 	});
-	numbered.sort((a, b) => a.index - b.index || a.id - b.id);
-	let covered = new Decimal(filled);
-	return numbered.map(order => {
-		const qty = new Decimal(order.qty);
-		const done = !order.canceled && covered.gte(qty.mul(0.99));
-		covered = Decimal.max(covered.minus(qty), 0);
-		return { ...order, done };
-	});
+	return numbered.sort((a, b) => a.index - b.index || a.id - b.id);
 }
 
-export type Take = ReturnType<typeof takesLeft>[number];
+export type Take = ReturnType<typeof numberTakes>[number];
 
 export function cutTakes(
 	takes: Take[],

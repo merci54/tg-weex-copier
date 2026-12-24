@@ -1,4 +1,18 @@
-import { ParsedSignal } from './signal.types';
+import { ParsedSignal, Side } from './signal.types';
+
+const isFar = (side: Side, entry: number, target: number) =>
+	side === 'LONG' ? target > entry * 5 : target < entry * 0.05;
+
+/** A far last target is a typo or a dream, the trade is good without it */
+export function splitTargets(signal: ParsedSignal, price: number) {
+	const entry = signal.entry ?? price;
+	const far = signal.targets.map(target => isFar(signal.side, entry, target));
+	const keep = (target: number, index: number) => far[0] || !far[index];
+	return {
+		near: signal.targets.filter(keep),
+		far: signal.targets.filter((target, index) => !keep(target, index))
+	};
+}
 
 export function validateSignal(
 	signal: ParsedSignal,
@@ -19,7 +33,7 @@ export function validateSignal(
 		return `target ${wrongTarget} is on the wrong side of entry ${entry}`;
 	}
 	const farTarget = signal.targets.find(target =>
-		isLong ? target > entry * 3 : target < entry * 0.05
+		isFar(signal.side, entry, target)
 	);
 	if (farTarget !== undefined) {
 		return `target ${farTarget} is too far from entry ${entry}`;

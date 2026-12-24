@@ -1,7 +1,15 @@
 import { openMessage } from './messages';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import {
+	BadGatewayException,
+	ConflictException,
+	Inject,
+	Injectable,
+	Logger,
+	NotFoundException
+} from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
+import { reason } from '../common/reason';
 import { AppConfig } from '../config/app.config';
 import {
 	SIGNAL_PARSED,
@@ -12,32 +20,67 @@ import {
 import {
 	EXCHANGE,
 	type ExchangeClient,
-	type SymbolInfo
+	type SymbolInfo,
+	type WaitingOrder
 } from '../exchange/exchange.types';
-import { Prisma } from '../generated/prisma/client';
-import type { Side } from '../parser/signal.types';
-import { validateSignal } from '../parser/signal.validator';
+import { isRefused } from '../exchange/weex.client';
+import type { Prisma, SignalStatus } from '../generated/prisma/client';
+import type { ParsedUpdate, Side } from '../parser/signal.types';
+import { splitTargets, validateSignal } from '../parser/signal.validator';
 import { PrismaService } from '../prisma/prisma.service';
 import {
-	breakevenPrice,
+	breakevenStop,
 	formatQty,
 	chooseLeverage,
 	cutTakes,
+	isTighter,
 	netPnl,
+	numberTakes,
 	roundStop,
 	riskAmount,
 	percentQty,
 	roundDown,
-	takesLeft,
 	positionSize,
 	roundPrice,
-	stepFromPrecision,
-	type Take
+	stepFromPrecision
 } from '../risk/risk';
 import { SettingsService } from '../signals/settings.service';
+import { money } from '../telegram/bot.format';
 import { NotifierService } from '../telegram/notifier.service';
-import { markets, scaleOf, scalePrice, scaleSignal } from './symbols';
-import { ACTIVE_STATUSES, clientId } from './trading.constants';
+import {
+	heldInfo,
+	markets,
+	sameCoin,
+	scaleOf,
+	scalePrice,
+	scaleSignal
+} from './symbols';
+import {
+	ACTIVE_STATUSES,
+	BY_HAND,
+	CANCELING,
+	clientId,
+	isOurs,
+	plannedOrder,
+	RISK_TOLERANCE
+} from './trading.constants';
+
+/** A signal completed long after it was posted needs this way to its first take */
+const LATE_MIN_R = 0.5;
+
+/** What a fix without a take or a percent closes */
+const PART = 0.4;
+
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+interface Target {
+	id: number;
+	symbol: string;
+	side: Side;
+	status: string;
+	entryPrice: unknown;
+	signal: { symbol: string; entry: unknown };
+}
 
 @Injectable()
 export class TradingService {
@@ -51,12 +94,19 @@ export class TradingService {
 		private readonly notifier: NotifierService
 	) {}
 
-	private async skip(signalId: number, symbol: string, reason: string) {
-		await this.prisma.signal.update({
-			where: { id: signalId },
-			data: { status: 'SKIPPED', skipReason: reason }
-		});
-		await this.notifier.send(`⏭ ${symbol}: skipped, ${reason}`);
+	/** A status that was not saved must not hide a trade that is open */
+	private async mark(
+		signalId: number,
+		status: SignalStatus,
+		skipReason?: string
+	) {
+		await this.prisma.signal
+			.update({ where: { id: signalId }, data: { status, skipReason } })
+			.catch(error =>
+				this.logger.error(
+					`Signal #${signalId} is not marked ${status}: ${reason(error)}`
+				)
+			);
 	}
 
 	async lossToday() {
@@ -64,9 +114,16 @@ export class TradingService {
 		start.setHours(0, 0, 0, 0);
 		const result = await this.prisma.position.aggregate({
 			where: {
-				status: 'CLOSED',
-				closedAt: { gte: start },
-				dryRun: this.config.dryRun
+				dryRun: this.config.dryRun,
+				OR: [
+					{ status: 'CLOSED', closedAt: { gte: start } },
+					// A part closed at a loss. An open profit may still be given back
+					{
+						status: { in: ACTIVE_STATUSES },
+						openedAt: { gte: start },
+						pnlUsd: { lt: 0 }
+					}
+				]
 			},
 			_sum: { pnlUsd: true }
 		});
@@ -74,40 +131,54 @@ export class TradingService {
 		return pnl < 0 ? -pnl : 0;
 	}
 
+	/** A pause does not cancel them, so they can still open a trade */
+	async waitingLimits() {
+		const limits = await this.prisma.position.findMany({
+			where: {
+				status: 'PENDING',
+				entryPrice: { not: null },
+				dryRun: this.config.dryRun
+			},
+			orderBy: { id: 'asc' }
+		});
+		return limits.map(item => item.symbol);
+	}
+
 	@OnEvent(SIGNAL_PARSED, { async: true, promisify: true })
 	async onSignal(event: SignalParsedEvent) {
+		const { signalId, signal, text } = event;
 		try {
-			await this.open(event);
+			const why = await this.open(event);
+			if (!why) return;
+			await this.notifier.send(
+				`⏭ ${signal.symbol}: skipped, ${why}\n\n${text}`
+			);
+			await this.mark(signalId, 'SKIPPED', why);
 		} catch (error) {
-			const message = (error as Error).message;
-			this.logger.error(`Signal #${event.signalId}: ${message}`);
-			await this.prisma.signal.update({
-				where: { id: event.signalId },
-				data: { status: 'FAILED', skipReason: message.slice(0, 500) }
-			});
-			await this.notifier.send(`❌ ${event.signal.symbol}: ${message}`);
+			const why = reason(error);
+			this.logger.error(`Signal #${signalId}: ${why}`);
+			await this.notifier.send(
+				`❌ ${signal.symbol}: not opened, ${why}\n\n${text}`
+			);
+			await this.mark(signalId, 'FAILED', why);
 		}
 	}
 
+	/** Returns why the signal is skipped, nothing when it is not */
 	private async open({
 		signalId,
 		topic,
 		postedAt,
+		completedAt,
 		signal: raw
-	}: SignalParsedEvent) {
+	}: SignalParsedEvent): Promise<string | void> {
 		const risk = this.config.risk;
-		let symbol = `${raw.symbol}USDT`;
+		if (await this.settings.isPaused()) return 'bot is paused';
 
-		if (await this.settings.isPaused())
-			return this.skip(signalId, symbol, 'bot is paused');
-
-		const ageMin = (Date.now() - postedAt.getTime()) / 60000;
+		const minutesSince = (date: Date) => (Date.now() - date.getTime()) / 60000;
+		const ageMin = minutesSince(completedAt);
 		if (ageMin > risk.maxSignalAgeMin) {
-			return this.skip(
-				signalId,
-				symbol,
-				`signal is ${ageMin.toFixed(1)} min old`
-			);
+			return `signal is ${ageMin.toFixed(1)} min old`;
 		}
 
 		const market =
@@ -115,40 +186,29 @@ export class TradingService {
 			(await this.findManualMarket(raw.symbol));
 		if (!market) {
 			const why = await this.exchange.whyNotTradable?.(`${raw.symbol}USDT`);
-			return this.skip(signalId, symbol, why ?? 'not traded on WEEX');
+			return why ?? 'not traded on WEEX';
 		}
-		const { info, manual } = market;
-		symbol = market.symbol;
-		const signal = scaleSignal(raw, market.scale);
+		const { symbol, info, manual } = market;
+		const scaled = scaleSignal(raw, market.scale);
 
 		const price = await this.exchange.lastPrice(symbol);
+		const { near, far } = splitTargets(scaled, price);
+		const signal = { ...scaled, targets: near };
 		const invalid = validateSignal(signal, price, risk.maxStopDistancePct);
-		if (invalid) return this.skip(signalId, symbol, invalid);
+		if (invalid) return invalid;
 
 		const active = await this.prisma.position.findMany({
 			where: { status: { in: ACTIVE_STATUSES }, dryRun: this.config.dryRun }
 		});
 		if (!manual && active.some(position => position.symbol === symbol)) {
-			return this.skip(
-				signalId,
-				symbol,
-				'position on this symbol is already open'
-			);
+			return 'position on this symbol is already open';
 		}
 		if (!manual && active.length >= risk.maxOpenPositions) {
-			return this.skip(
-				signalId,
-				symbol,
-				`already ${active.length} open positions`
-			);
+			return `already ${active.length} open positions`;
 		}
 		const loss = await this.lossToday();
 		if (loss >= risk.dailyLossLimitUsd) {
-			return this.skip(
-				signalId,
-				symbol,
-				`daily loss limit reached ($${loss.toFixed(2)})`
-			);
+			return `daily loss limit reached ($${loss.toFixed(2)})`;
 		}
 
 		const useMarket =
@@ -156,8 +216,22 @@ export class TradingService {
 			(Math.abs(price - signal.entry) / signal.entry) * 100 <=
 				risk.entryTolerancePct;
 		const entry = useMarket ? price : signal.entry!;
+		if (minutesSince(postedAt) > risk.maxSignalAgeMin) {
+			const way = Math.min(...signal.targets.map(to => Math.abs(to - entry)));
+			const left = way / Math.abs(entry - signal.stop);
+			if (left < LATE_MIN_R) {
+				return `the author completed it late, only ${left.toFixed(1)}R is left to the first target`;
+			}
+		}
 		const fee = Math.max(risk.feeRate, info.takerFee);
-		const available = await this.exchange.availableUsdt();
+		const [{ available }, held, waiting] = await Promise.all([
+			this.exchange.balance(),
+			manual ? [] : this.exchange.positions(),
+			manual ? [] : this.leftOrders(symbol)
+		]);
+		if (held.some(item => item.symbol === symbol)) {
+			return 'WEEX already has a position on this symbol that the bot did not open';
+		}
 		const riskUsd = riskAmount({
 			pct: risk.riskPerTradePct,
 			usd: risk.riskPerTradeUsd,
@@ -165,7 +239,7 @@ export class TradingService {
 			topicUsd: topic === null ? undefined : risk.riskByTopic.get(topic)
 		});
 		if (riskUsd <= 0) {
-			return this.skip(signalId, symbol, 'no balance to risk');
+			return 'no balance to risk';
 		}
 		const size = positionSize({
 			entry,
@@ -176,11 +250,10 @@ export class TradingService {
 			minQty: info.minQty
 		});
 		if (size.tooSmall) {
-			return this.skip(
-				signalId,
-				symbol,
-				`risk $${riskUsd} is below min size ${info.minQty}`
-			);
+			return `the smallest order on WEEX is ${info.minQty}, it loses $${size.lossAtStop.toFixed(2)} at the stop, the risk is $${riskUsd}`;
+		}
+		if (!manual && info.maxQty && size.qty.gt(info.maxQty)) {
+			return `size ${size.qty.toString()} is above the WEEX maximum ${info.maxQty}`;
 		}
 
 		const leverage = chooseLeverage({
@@ -190,36 +263,47 @@ export class TradingService {
 			availableUsd: available,
 			maxMarginShare: risk.maxMarginShare,
 			maxLeverage: Math.min(risk.maxLeverage, info.maxLeverage),
+			coinMaxLeverage: info.maxLeverage,
 			freeSlots: Math.max(1, risk.maxOpenPositions - active.length)
 		});
-		if (!leverage.ok) return this.skip(signalId, symbol, leverage.reason);
+		if (!leverage.ok) return leverage.reason;
 
 		const qty = formatQty(size.qty, info.quantityPrecision);
+		const card = {
+			side: signal.side,
+			symbol,
+			leverage: leverage.leverage,
+			market: useMarket,
+			entry,
+			stop: signal.stop,
+			qty,
+			riskUsd,
+			margin: leverage.margin.toNumber(),
+			targets: signal.targets,
+			note:
+				[
+					raw.ignored &&
+						`target ${raw.ignored.join(', ')} is on the wrong side of the stop and left out`,
+					far.length && `target ${far.join(', ')} is out of reach and left out`
+				]
+					.filter(Boolean)
+					.join('\n') || undefined
+		};
 		if (manual) {
-			await this.prisma.signal.update({
-				where: { id: signalId },
-				data: {
-					status: 'SKIPPED',
-					skipReason: 'not tradable via API, sent to open by hand'
-				}
-			});
-			await this.notifier.sendHtml(
-				openMessage({
-					manual: true,
-					side: signal.side,
-					symbol,
-					leverage: leverage.leverage,
-					market: useMarket,
-					entry,
-					stop: signal.stop,
-					qty,
-					margin: leverage.margin.toNumber(),
-					riskUsd,
-					targets: signal.targets
-				})
-			);
+			await this.notifier.sendHtml(openMessage({ ...card, manual: true }));
+			await this.mark(signalId, 'SKIPPED', BY_HAND);
 			return;
 		}
+		if (far.length) {
+			const targets = raw.targets.filter(
+				(_, index) => !far.includes(scaled.targets[index]!)
+			);
+			await this.prisma.signal.update({
+				where: { id: signalId },
+				data: { targets }
+			});
+		}
+		await this.removeLeft(symbol, waiting);
 		const position = await this.prisma.position.create({
 			data: {
 				signalId,
@@ -235,11 +319,22 @@ export class TradingService {
 			}
 		});
 
-		let orderId: string | null = null;
+		const clientOrderId = clientId(position.id, 'e');
+		const order = await this.prisma.order.create({
+			data: {
+				positionId: position.id,
+				kind: 'ENTRY',
+				clientOrderId,
+				price: useMarket ? null : entry,
+				qty,
+				status: 'NEW'
+			}
+		});
+		let placing = false;
 		try {
 			await this.exchange.setLeverage(symbol, leverage.leverage);
-			const entryClientId = clientId(position.id, 'e');
-			orderId = await this.exchange.placeEntry({
+			placing = true;
+			const orderId = await this.exchange.placeEntry({
 				symbol,
 				side: signal.side,
 				qty,
@@ -248,68 +343,62 @@ export class TradingService {
 					? undefined
 					: roundPrice(entry, info.pricePrecision).toString(),
 				stopPrice: roundPrice(signal.stop, info.pricePrecision).toString(),
-				clientOrderId: entryClientId
+				clientOrderId
 			});
-			await this.prisma.order.create({
-				data: {
-					positionId: position.id,
-					kind: 'ENTRY',
-					exchangeOrderId: orderId,
-					clientOrderId: entryClientId,
-					price: useMarket ? null : entry,
-					qty,
-					status: 'NEW'
-				}
-			});
-			await this.prisma.position.update({
-				where: { id: position.id },
-				data: { entryOrderId: orderId }
-			});
+			await this.prisma.$transaction([
+				this.prisma.order.update({
+					where: { id: order.id },
+					data: { exchangeOrderId: orderId }
+				}),
+				this.prisma.position.update({
+					where: { id: position.id },
+					data: { entryOrderId: orderId }
+				})
+			]);
 		} catch (error) {
-			await this.prisma.position.update({
-				where: { id: position.id },
-				data: { status: 'FAILED' }
-			});
-			const placed = orderId;
-			const cancelled = placed
-				? await this.exchange
-						.cancelOrder(symbol, placed)
-						.then(() => true)
-						.catch(() => false)
-				: false;
-			const live = await this.exchange
-				.position(symbol, signal.side)
-				.catch(() => null);
-			if (live && live.size > 0) {
-				await this.notifier.send(
-					`🚨 ${symbol}: the entry call failed but WEEX shows an open ${signal.side} of ${live.size}. The bot does not manage it, set a stop by hand`
-				);
-			} else if (!cancelled) {
-				await this.notifier.send(
-					`🚨 ${symbol}: the entry call failed (${(error as Error).message}). Check WEEX for a resting entry order and cancel it by hand`
-				);
+			if (!placing || isRefused(error)) {
+				await this.prisma.$transaction([
+					this.prisma.order.update({
+						where: { id: order.id },
+						data: { status: 'REJECTED' }
+					}),
+					this.prisma.position.update({
+						where: { id: position.id },
+						data: { status: 'FAILED', remainingQty: 0, closedAt: new Date() }
+					})
+				]);
+				throw error;
 			}
-			throw error;
+			card.note = `no clear answer about the entry (${reason(error)}), the bot is looking for the order on WEEX`;
 		}
 
-		await this.prisma.signal.update({
-			where: { id: signalId },
-			data: { status: 'OPENED' }
-		});
-		await this.notifier.sendHtml(
-			openMessage({
-				side: signal.side,
-				symbol,
-				leverage: leverage.leverage,
-				market: useMarket,
-				entry,
-				stop: signal.stop,
-				qty,
-				riskUsd,
-				margin: leverage.margin.toNumber(),
-				targets: signal.targets
-			})
-		);
+		await this.mark(signalId, 'OPENED');
+		await this.notifier.sendHtml(openMessage(card));
+	}
+
+	/** Stops and takes an earlier trade of the bot left on this coin */
+	private async leftOrders(symbol: string) {
+		try {
+			const waiting = await this.exchange.waitingOrders();
+			return waiting.filter(
+				item => item.symbol === symbol && isOurs(item.clientId)
+			);
+		} catch (error) {
+			this.logger.warn(`${symbol}: old orders not read: ${reason(error)}`);
+			return [];
+		}
+	}
+
+	private async removeLeft(symbol: string, orders: WaitingOrder[]) {
+		for (const { id, trigger } of orders) {
+			await this.exchange
+				.cancelAlgo(id)
+				.catch(error =>
+					this.notifier.send(
+						`⚠️ ${symbol}: an old order at ${trigger} is still on WEEX (${reason(error)}), remove it by hand`
+					)
+				);
+		}
 	}
 
 	@OnEvent(UPDATE_PARSED, { async: true, promisify: true })
@@ -317,97 +406,190 @@ export class TradingService {
 		try {
 			await this.applyUpdate(event);
 		} catch (error) {
-			const text = (error as Error).message;
-			this.logger.error(`Update ${event.update.action}: ${text}`);
-			await this.notifier.send(`❌ ${event.update.action} failed: ${text}`);
+			const why = reason(error);
+			this.logger.error(`Update ${event.update.action}: ${why}`);
+			await this.notifier.send(
+				`❌ ${event.update.action} failed: ${why}\n\n${event.text}`
+			);
 		}
 	}
 
-	private async applyUpdate({
-		channelId,
-		topic,
-		signalId,
-		update
-	}: UpdateParsedEvent) {
-		let positions;
-		if (signalId !== null) {
-			positions = await this.prisma.position.findMany({
-				where: {
-					signalId,
-					status: { in: ACTIVE_STATUSES },
-					dryRun: this.config.dryRun
-				},
-				include: { signal: { select: { symbol: true } } }
-			});
-		} else if (update.symbol || update.all) {
-			positions = await this.prisma.position.findMany({
-				where: {
-					status: { in: ACTIVE_STATUSES },
-					dryRun: this.config.dryRun,
-					signal: { channelId, topic },
-					...(update.symbol
-						? {
-								symbol: {
-									in: markets(update.symbol).map(market => market.symbol)
-								}
-							}
-						: {})
-				},
-				orderBy: { createdAt: 'desc' },
-				include: { signal: { select: { symbol: true } } }
-			});
-		} else {
-			const open = await this.prisma.position.count({
-				where: {
-					status: { in: ACTIVE_STATUSES },
-					dryRun: this.config.dryRun,
-					signal: { channelId, topic }
-				}
-			});
-			if (open) {
-				await this.notifier.send(
-					`⚠️ Channel says "${update.action}" without replying to a signal, check it by hand`
-				);
-			}
-			return;
-		}
-		if (!positions.length) return;
+	private async applyUpdate(event: UpdateParsedEvent) {
+		const { update, text, signalId, before } = event;
+		const positions = await this.findPositions(event);
 		if (positions.length > 1 && !update.all) {
 			await this.notifier.send(
-				`⚠️ Channel update "${update.action}" matches ${positions.length} positions, do it by hand`
+				`⚠️ Channel update "${update.action}" matches ${positions.length} positions, do it by hand\n\n${text}`
 			);
 			return;
 		}
+		if (update.all) await this.nameOthers(event, positions);
 		for (const position of positions) {
-			try {
-				if (update.partial && update.action !== 'CLOSE') {
-					await this.closePart(
+			const run = (work: Promise<unknown>, what: string = update.action) =>
+				work.catch(error =>
+					this.notifier.send(`❌ ${position.symbol} ${what}: ${reason(error)}`)
+				);
+			const late =
+				update.action !== 'CLOSE' &&
+				(update.partial ||
+					update.action === 'BREAKEVEN' ||
+					(before === null && this.isPastEntry(position, update)));
+			if (position.status === 'PENDING' && late) {
+				await run(
+					this.close(
+						position.id,
+						'the author is already taking profit, it is late to enter',
+						true
+					)
+				);
+				await run(this.keepStop(position, update));
+				continue;
+			}
+			if (update.partial && update.action !== 'CLOSE') {
+				await run(
+					this.closePart(
 						position.id,
 						update.percent,
 						update.take,
-						update.ofInitial
-					);
-				}
-				if (update.action === 'CANCEL_ENTRY') {
-					if (position.status === 'PENDING') {
-						await this.close(position.id, 'author cancelled the limit', true);
-					}
-				} else if (update.action === 'CLOSE') {
-					await this.close(position.id, 'channel said close');
-				} else if (update.action === 'BREAKEVEN') {
-					await this.moveStopToBreakeven(position.id);
-				} else if (update.price !== null) {
-					await this.moveStop(
-						position.id,
-						scalePrice(
-							update.price,
-							scaleOf(position.symbol, position.signal.symbol)
-						)
-					);
-				}
-			} catch (error) {
+						update.ofInitial,
+						update.unsure
+					),
+					'the part is not closed'
+				);
+			}
+			await run(this.act(position, update, text, before));
+		}
+	}
+
+	/** A stop there means that the author is in the trade and in profit */
+	private isPastEntry(position: Target, { action, price }: ParsedUpdate) {
+		const { symbol, side, entryPrice, signal } = position;
+		if (action !== 'MOVE_STOP' || price === null || !entryPrice) return false;
+		const stop = scalePrice(price, scaleOf(symbol, signal.symbol));
+		return !isTighter(side, Number(entryPrice), stop);
+	}
+
+	private openTrades(where: Prisma.PositionWhereInput): Promise<Target[]> {
+		return this.prisma.position.findMany({
+			where: {
+				...where,
+				status: { in: ACTIVE_STATUSES },
+				dryRun: this.config.dryRun
+			},
+			orderBy: { createdAt: 'desc' },
+			include: { signal: { select: { symbol: true, entry: true } } }
+		});
+	}
+
+	/** A post about one trade must not close or change every other */
+	private async nameOthers(
+		{ channelId, topic, update, text }: UpdateParsedEvent,
+		changed: Target[]
+	) {
+		const open = await this.openTrades({ signal: { channelId, topic } });
+		const others = open.filter(({ id }) => !changed.some(own => own.id === id));
+		if (!others.length) return;
+		const names = (list: Target[]) => list.map(item => item.symbol).join(', ');
+		await this.notifier.send(
+			`⚠️ Channel says "${update.action}" about all trades, the bot changes ${changed.length ? `only ${names(changed)}` : 'nothing'}. Check by hand: ${names(others)}\n\n${text}`
+		);
+	}
+
+	/** The positions an update is about, for an unclear one only tells the user */
+	private async findPositions({
+		channelId,
+		topic,
+		signalId,
+		update,
+		text
+	}: UpdateParsedEvent): Promise<Target[]> {
+		const { action, symbol, all } = update;
+		const inTopic = { signal: { channelId, topic } };
+		const onCoin = (coin: string) =>
+			this.openTrades({
+				...inTopic,
+				symbol: { in: markets(coin).map(market => market.symbol) }
+			});
+
+		if (signalId === null) {
+			const named = symbol ? await onCoin(symbol) : [];
+			if (named.length) return named;
+			if (symbol && all) return [];
+			const open = await this.openTrades(inTopic);
+			if (all || !open.length) return open;
+			await this.notifier.send(
+				`⚠️ Channel says "${action}" without replying to a signal, check it by hand\n\n${text}`
+			);
+			return [];
+		}
+
+		const signal = await this.prisma.signal.findUnique({
+			where: { id: signalId },
+			include: { position: true }
+		});
+		if (!signal) return [];
+		if (symbol && !sameCoin(symbol, signal.symbol)) {
+			const named = await onCoin(symbol);
+			if (named.length) {
 				await this.notifier.send(
-					`❌ ${position.symbol} ${update.action}: ${(error as Error).message}`
+					`⚠️ Channel says "${action}" about ${symbol} in a reply to ${signal.symbol}, check it by hand\n\n${text}`
+				);
+				return [];
+			}
+		}
+		if (signal.position) return this.openTrades({ signalId });
+		if (signal.skipReason === BY_HAND) {
+			await this.notifier.send(
+				`✋ ${signal.symbol}: the author says "${action}". If you opened it by hand, do the same on WEEX\n\n${text}`
+			);
+			return [];
+		}
+		// Two signals on one coin can be separate plans, so the owner decides
+		const held = await onCoin(signal.symbol);
+		const same = held.find(item => item.side === signal.side);
+		if (same && action !== 'CANCEL_ENTRY') {
+			await this.notifier.send(
+				`⚠️ Channel says "${action}" about a ${signal.symbol} signal that the bot skipped. It holds ${same.symbol} by another signal, check it by hand\n\n${text}`
+			);
+		}
+		return [];
+	}
+
+	private async act(
+		position: Target,
+		update: ParsedUpdate,
+		text: string,
+		before: number | null
+	) {
+		if (update.action === 'CANCEL_ENTRY') {
+			if (position.status === 'PENDING') {
+				await this.close(position.id, 'the author cancelled the limit', true);
+			} else if (position.signal.entry !== null) {
+				await this.notifier.send(
+					`⚠️ ${position.symbol}: the author cancelled a limit, but the bot is already in the trade, decide by hand`
+				);
+			}
+		} else if (update.action === 'CLOSE') {
+			await this.close(position.id, 'channel said close');
+		} else if (update.action === 'BREAKEVEN') {
+			await this.moveStopToBreakeven(position.id);
+		} else if (update.action === 'MOVE_STOP' || update.action === 'MOVE_TAKE') {
+			const take = update.take ? `take ${update.take}` : 'a take';
+			if (update.price === null) {
+				const what = update.action === 'MOVE_STOP' ? 'the stop' : take;
+				await this.notifier.send(
+					`⚠️ ${position.symbol}: the author moves ${what}, but the bot sees no price in the post and changes nothing, check it by hand\n\n${text}`
+				);
+				return;
+			}
+			const scale = scaleOf(position.symbol, position.signal.symbol);
+			const price = scalePrice(update.price, scale);
+			if (update.action === 'MOVE_STOP') {
+				const from = before === null ? null : scalePrice(before, scale);
+				await this.moveStop(position.id, price, from);
+			} else {
+				await this.notifier.send(
+					`🎯 ${position.symbol}: the author puts ${take} at ${price}. The bot does not move takes, change it on WEEX if you want the same\n\n${text}`
 				);
 			}
 		}
@@ -430,67 +612,180 @@ export class TradingService {
 		return null;
 	}
 
-	async moveStop(positionId: number, price: number) {
-		const position = await this.prisma.position.findUniqueOrThrow({
-			where: { id: positionId }
-		});
-		if (!ACTIVE_STATUSES.includes(position.status)) {
-			throw new Error(`position is ${position.status.toLowerCase()}`);
-		}
-		if (position.status === 'PENDING') {
-			await this.prisma.position.update({
-				where: { id: positionId },
-				data: { stopPrice: price }
-			});
-			await this.notifier.send(
-				`🛡 ${position.symbol}: stop will be ${price} after the entry fills`
-			);
-			return;
-		}
-		if (!position.slOrderId) throw new Error('stop order is not known yet');
-		const info = await this.exchange.symbolInfo(position.symbol);
-		const last = await this.exchange.lastPrice(position.symbol);
-		const valid = position.side === 'LONG' ? price < last : price > last;
-		if (!valid)
-			throw new Error(`new stop ${price} is past the market price ${last}`);
-		const trigger = roundStop(
-			position.side,
-			price,
-			info?.pricePrecision ?? 8
-		).toString();
-		await this.exchange.moveStop(position.slOrderId, trigger);
-		await this.prisma.position.update({
-			where: { id: positionId },
-			data: { stopPrice: trigger }
-		});
-		await this.notifier.send(`🛡 ${position.symbol}: stop moved to ${trigger}`);
+	private fee(info: SymbolInfo) {
+		return Math.max(this.config.risk.feeRate, info.takerFee);
 	}
 
-	async moveStopToBreakeven(positionId: number) {
-		const position = await this.prisma.position.findUniqueOrThrow({
+	private async active(positionId: number) {
+		const position = await this.prisma.position.findUnique({
 			where: { id: positionId }
 		});
-		if (position.status === 'PENDING') {
+		if (!position) throw new NotFoundException('no such position');
+		if (!ACTIVE_STATUSES.includes(position.status)) {
+			throw new ConflictException(
+				`position is ${position.status.toLowerCase()}`
+			);
+		}
+		if (position.dryRun !== this.config.dryRun) {
+			throw new ConflictException(
+				`position belongs to ${position.dryRun ? 'paper' : 'live'} mode`
+			);
+		}
+		return position;
+	}
+
+	/** Leaves one stop for the monitor to set later, or none */
+	private async planStop(positionId: number, price?: string) {
+		await this.prisma.order.updateMany({
+			where: { positionId, kind: 'STOP_LOSS', status: 'NEW' },
+			data: { status: 'CANCELED' }
+		});
+		if (!price) return;
+		await this.prisma.order.create({
+			data: plannedOrder(positionId, 'STOP_LOSS', '0', price)
+		});
+	}
+
+	/** A limit may have filled before it is cancelled, then it gets this stop */
+	private async keepStop(position: Target, update: ParsedUpdate) {
+		const { id, symbol, side, entryPrice, signal } = position;
+		if (!entryPrice) return;
+		const past = this.isPastEntry(position, update);
+		if (!past && update.action !== 'BREAKEVEN') return;
+		const stop = past
+			? scalePrice(update.price!, scaleOf(symbol, signal.symbol))
+			: Number(entryPrice);
+		const { pricePrecision } = await heldInfo(this.exchange, symbol);
+		await this.planStop(id, roundStop(side, stop, pricePrecision).toString());
+	}
+
+	/** `before` is the stop the same post named before the author edited it */
+	async moveStop(
+		positionId: number,
+		price: number,
+		before: number | null = null
+	) {
+		const position = await this.active(positionId);
+		const { symbol, side } = position;
+		const pending = position.status === 'PENDING';
+		const info = await heldInfo(this.exchange, symbol);
+		const last = await this.exchange.lastPrice(symbol);
+		const entry = Number(position.entryPrice ?? last);
+		const old = Number(position.stopPrice);
+		const edge = pending ? entry : last;
+		if (!isTighter(side, edge, price)) {
+			throw new ConflictException(
+				`new stop ${price} is already past the ${pending ? 'entry' : 'market'} price ${edge}, the stop stays at ${old}. If you want out, close by hand`
+			);
+		}
+		const stop = roundStop(side, price, info.pricePrecision).toString();
+		const moved = before !== null && isTighter(side, old, before);
+		if (moved && !isTighter(side, stop, old)) {
 			await this.notifier.send(
-				`ℹ️ ${position.symbol}: breakeven asked before the entry filled, the stop stays at the signal stop`
+				`ℹ️ ${symbol}: the author edited the stop in the post to ${stop}, but it has moved to ${old} since then, the bot keeps it there`
 			);
 			return;
 		}
-		if (!position.entryPrice) throw new Error('entry price is not known yet');
-		const info = await this.exchange.symbolInfo(position.symbol);
-		const price = breakevenPrice(
-			position.side,
-			position.entryPrice.toString(),
-			Math.max(this.config.risk.feeRate, info?.takerFee ?? 0)
+		const riskUsd = Number(position.riskUsd);
+		const realized = Number(position.pnlUsd ?? 0);
+		const held = position.remainingQty.toString();
+		const result = netPnl(side, entry, stop, held, this.fee(info))
+			.plus(realized)
+			.toNumber();
+		if (isTighter(side, old, stop) && -result > riskUsd * RISK_TOLERANCE) {
+			const { qty: fits } = positionSize({
+				entry,
+				stop,
+				riskUsd: riskUsd + realized,
+				feeRate: this.fee(info),
+				qtyStep: stepFromPrecision(info.quantityPrecision),
+				minQty: info.minQty
+			});
+			const how = pending
+				? 'decide by hand'
+				: `if you agree with the author, close ${new Decimal(held).minus(fits).toString()} of ${held} by hand, wait for the bot to report it and then move the stop on WEEX`;
+			await this.notifier.send(
+				`⚠️ ${symbol}: the author moves the stop to ${stop}, there the loss is $${(-result).toFixed(2)} with a risk of $${riskUsd}. The stop stays at ${old}, ${how}`
+			);
+			return;
+		}
+		// A stop planned earlier must not win over this one
+		await this.planStop(positionId);
+		if (pending) {
+			await this.prisma.position.update({
+				where: { id: positionId },
+				data: { stopPrice: stop }
+			});
+			await this.notifier.send(
+				`🛡 ${symbol}: stop will be ${stop} after the entry fills`
+			);
+			return;
+		}
+		try {
+			if (!position.slOrderId) throw new Error('its order is not known yet');
+			await this.exchange.moveStop(position.slOrderId, stop);
+		} catch (error) {
+			const again = isTighter(side, stop, old);
+			if (again) await this.planStop(positionId, stop);
+			throw new BadGatewayException(
+				`the stop is still at ${old}, not at ${stop} (${reason(error)})${again ? ', the bot will try again' : ''}`
+			);
+		}
+		await this.prisma.position.update({
+			where: { id: positionId },
+			data: {
+				stopPrice: stop,
+				// The author chose the stop, so the bot does not move it after the take
+				status: realized > 0 ? 'TP1_HIT' : position.status
+			}
+		});
+		await this.notifier.send(
+			`🛡 ${symbol}: stop moved to ${stop}, the trade ends there at ${money(result)}`
 		);
-		await this.moveStop(positionId, price.toNumber());
+	}
+
+	/** Returns what was done, for the API */
+	async moveStopToBreakeven(positionId: number) {
+		const position = await this.active(positionId);
+		const { symbol, side } = position;
+		if (position.status === 'PENDING' || !position.entryPrice) {
+			throw new ConflictException('the entry is not filled yet');
+		}
+		const info = await heldInfo(this.exchange, symbol);
+		const last = await this.exchange.lastPrice(symbol);
+		const entry = position.entryPrice.toString();
+		const old = Number(position.stopPrice);
+		const stop = breakevenStop(
+			side,
+			entry,
+			this.fee(info),
+			last,
+			info.pricePrecision
+		);
+		if (!isTighter(side, stop ?? entry, old)) {
+			await this.notifier.send(
+				`ℹ️ ${symbol}: the stop ${old} is already not worse than breakeven`
+			);
+			return 'already there';
+		}
+		if (stop) {
+			await this.moveStop(positionId, stop.toNumber());
+			return 'moved';
+		}
+		const later = roundPrice(entry, info.pricePrecision).toString();
+		await this.planStop(positionId, later);
+		await this.notifier.send(
+			`⏳ ${symbol}: the price ${last} is past the entry, so the stop stays at ${old} and moves to ${later} when the price returns`
+		);
+		return 'waiting for the price to return';
 	}
 
 	async closePart(
 		positionId: number,
 		percent: number | null,
 		take: number | null,
-		ofInitial = false
+		ofInitial = false,
+		unsure = false
 	) {
 		const position = await this.prisma.position.findUniqueOrThrow({
 			where: { id: positionId },
@@ -498,25 +793,69 @@ export class TradingService {
 				orders: { where: { kind: 'TAKE_PROFIT' }, orderBy: { id: 'asc' } }
 			}
 		});
-		if (position.status === 'PENDING') {
+		const { symbol, side } = position;
+		const since = position.createdAt.getTime() - 60_000;
+		let live = await this.exchange.position(symbol, side);
+		if (!live) {
+			// One empty answer does not mean that the position is closed
+			await pause(1500);
+			live = await this.exchange.position(symbol, side);
+		}
+		if (!live) {
 			await this.notifier.send(
-				`ℹ️ ${position.symbol}: author fixed a part, entry is not filled yet`
+				`ℹ️ ${symbol}: author fixed a part, but WEEX shows no position now`
 			);
 			return;
 		}
-		const info = await this.exchange.symbolInfo(position.symbol);
-		if (!info) throw new Error('symbol info is missing');
-		const remaining = new Decimal(position.remainingQty.toString());
-		const filled = new Decimal(position.qty.toString()).minus(remaining);
-		const takes = takesLeft(
-			position.orders.map(order => ({
-				id: order.id,
-				exchangeOrderId: order.exchangeOrderId,
-				price: order.price?.toString() ?? null,
-				qty: order.qty.toString(),
-				canceled: order.status === 'CANCELED'
-			})),
-			filled
+		const info = await this.exchange.symbolInfo(symbol);
+		if (!info) {
+			// The takes work without the API, a cancelled one could not be placed again
+			throw new Error('WEEX takes no API orders on it now, close it by hand');
+		}
+		const saved = position.remainingQty.toString();
+		let remaining = Decimal.min(saved, live.size);
+		const waiting = await this.exchange.waitingOrders();
+		const onWeex = (id: string | null) => waiting.some(item => item.id === id);
+		const missing = position.orders.some(
+			({ status, exchangeOrderId: id }) =>
+				['NEW', CANCELING].includes(status) && id !== null && !onWeex(id)
+		);
+		let fills = missing ? await this.exchange.fills(symbol, since) : [];
+		const unclear = position.orders.some(
+			({ status, exchangeOrderId: id }) =>
+				status === 'NEW' &&
+				id !== null &&
+				!onWeex(id) &&
+				!fills.some(fill => fill.orderId === id)
+		);
+		if (unclear && !remaining.lt(saved)) {
+			// The fill of a take can show a moment later than the take disappears
+			await pause(3000);
+			fills = await this.exchange.fills(symbol, since);
+			live = (await this.exchange.position(symbol, side)) ?? live;
+			remaining = Decimal.min(saved, live.size);
+		}
+		const takes = numberTakes(
+			position.orders.map(({ clientOrderId, status, ...order }) => {
+				const exchangeOrderId =
+					order.exchangeOrderId ??
+					waiting.find(item => item.clientId === clientOrderId)?.id ??
+					null;
+				const here = exchangeOrderId === null || onWeex(exchangeOrderId);
+				const sold = fills.some(fill => fill.orderId === exchangeOrderId);
+				// The user may have removed a take on WEEX, then it did not fill
+				const removed =
+					status === 'NEW' && !here && !sold && !remaining.lt(saved);
+				const canceled = status === 'CANCELED' || removed;
+				return {
+					id: order.id,
+					exchangeOrderId,
+					price: order.price?.toString() ?? null,
+					qty: order.qty.toString(),
+					canceled,
+					done: !canceled && !here && (status !== CANCELING || sold)
+				};
+			})
 		);
 		const open = takes.find(item => !item.done && !item.canceled);
 		const named = takes.filter(item => item.index === (take ?? 0) - 1);
@@ -527,279 +866,220 @@ export class TradingService {
 			open;
 		if (take !== null && percent === null && (!target || target.done)) {
 			await this.notifier.send(
-				`ℹ️ ${position.symbol}: author fixed take ${take}, it is already done`
+				`ℹ️ ${symbol}: author fixed take ${take}, it is already done`
 			);
 			return;
 		}
+		// "Fixed a part" must not close everything when one take is left
+		const whole =
+			target &&
+			!target.canceled &&
+			((take && !unsure) || remaining.minus(target.qty).gte(info.minQty))
+				? new Decimal(target.qty)
+				: remaining.mul(PART);
 		const wanted = percent
 			? percentQty(position.qty.toString(), remaining, percent, ofInitial)
-			: target && !target.canceled
-				? new Decimal(target.qty)
-				: remaining.mul(0.4);
-		let qty = roundDown(wanted, stepFromPrecision(info.quantityPrecision));
+			: whole;
+		let qty = Decimal.min(
+			roundDown(wanted, stepFromPrecision(info.quantityPrecision)),
+			remaining
+		);
 		if (qty.lt(info.minQty)) {
 			await this.notifier.send(
-				`ℹ️ ${position.symbol}: author fixed a part, but ${qty.toString()} is below the minimum ${info.minQty}, nothing closed`
+				`ℹ️ ${symbol}: author fixed a part, but ${qty.toString()} is below the minimum ${info.minQty}, nothing closed`
 			);
 			return;
 		}
-		const live = await this.exchange.position(position.symbol, position.side);
-		if (!live || live.size <= 0) {
-			await this.notifier.send(
-				`ℹ️ ${position.symbol}: author fixed a part, but the position is already closed on WEEX`
-			);
-			return;
-		}
-		const size = new Decimal(live.size);
-		if (qty.gte(remaining)) qty = remaining;
-		if (qty.gt(size)) qty = size;
 
 		const cuts: ReturnType<typeof cutTakes> = [];
+		let size = new Decimal(live.size);
 		for (const cut of cutTakes(
 			takes,
 			target?.id ?? null,
 			remaining.minus(qty),
 			info.minQty
 		)) {
-			if (cut.exchangeOrderId) {
-				try {
-					await this.exchange.cancelAlgo(cut.exchangeOrderId);
-				} catch (error) {
-					const reason = `take ${cut.index + 1} could not be cancelled (${(error as Error).message})`;
-					if (cuts.length === 0) {
-						await this.notifier.send(
-							`ℹ️ ${position.symbol}: ${reason}, most likely it already filled, nothing closed`
-						);
-						return;
-					}
-					await this.notifier.send(
-						`⚠️ ${position.symbol}: ${reason}, it stays as it was`
-					);
+			const mark = (status: string) =>
+				this.prisma.order.update({ where: { id: cut.id }, data: { status } });
+			// When the close stops half way, the monitor puts this take back
+			await mark(CANCELING);
+			const { exchangeOrderId: id } = cut;
+			const state = id ? await this.cancelTake(id) : 'cancelled';
+			if (state === 'waiting') {
+				await mark('NEW');
+				await this.notifier.send(
+					`⚠️ ${symbol}: take ${cut.index + 1} could not be cancelled, it stays as it was`
+				);
+				continue;
+			}
+			if (state === 'gone') {
+				// WEEX may show the fill or the new size a moment later
+				const look = async () => {
+					const sold = (await this.exchange.fills(symbol, since))
+						.filter(fill => fill.orderId === id)
+						.reduce((sum, fill) => sum.plus(fill.qty), new Decimal(0));
+					const now = await this.exchange.position(symbol, side);
+					return Decimal.max(sold, size.minus(now?.size ?? 0));
+				};
+				let filled = await look();
+				if (filled.lte(0)) {
+					await pause(3000);
+					filled = await look();
+				}
+				if (filled.gt(0)) {
+					await mark('NEW');
+					size = size.minus(filled);
+					qty = qty.minus(filled);
 					continue;
 				}
 			}
-			await this.prisma.order.update({
-				where: { id: cut.id },
-				data: { status: 'CANCELED' }
-			});
 			cuts.push(cut);
 		}
-		const fixClientId = clientId(position.id, 'f');
-		let orderId: string;
+		if (qty.lt(info.minQty)) {
+			await this.notifier.send(
+				`ℹ️ ${symbol}: author fixed a part, the take has just filled for it, nothing more to close`
+			);
+			return;
+		}
+
+		const order = plannedOrder(positionId, 'CLOSE', qty.toString());
+		const rest = cuts.filter(cut => cut.left.gt(0));
+		await this.prisma.$transaction([
+			this.prisma.order.create({ data: order }),
+			// The cancelled row keeps only the closed part
+			...cuts.map(cut =>
+				this.prisma.order.update({
+					where: { id: cut.id },
+					data: {
+						status: 'CANCELED',
+						qty: new Decimal(cut.qty).minus(cut.left).toString()
+					}
+				})
+			),
+			...rest.map(cut =>
+				this.prisma.order.create({
+					data: plannedOrder(
+						positionId,
+						'TAKE_PROFIT',
+						cut.left.toString(),
+						String(cut.price)
+					)
+				})
+			)
+		]);
+		const { clientOrderId } = order;
+		let note = '';
 		try {
-			orderId = await this.exchange.closePosition(
-				position.symbol,
-				position.side,
+			const exchangeOrderId = await this.exchange.closePosition(
+				symbol,
+				side,
 				formatQty(qty, info.quantityPrecision),
-				fixClientId
+				clientOrderId
 			);
+			await this.prisma.order.update({
+				where: { clientOrderId },
+				data: { exchangeOrderId }
+			});
 		} catch (error) {
-			for (const cut of cuts) {
-				await this.placeTakeAgain(position, cut, new Decimal(cut.qty), info);
+			if (isRefused(error)) {
+				await this.prisma.$transaction([
+					this.prisma.order.update({
+						where: { clientOrderId },
+						data: { status: 'REJECTED' }
+					}),
+					this.prisma.order.updateMany({
+						where: { id: { in: cuts.map(cut => cut.id) } },
+						data: { status: CANCELING }
+					})
+				]);
+				throw error;
 			}
-			throw error;
+			note = `, no clear answer (${reason(error)}), the bot will check it and try again`;
 		}
-		await this.prisma.order.create({
-			data: {
-				positionId,
-				kind: 'CLOSE',
-				exchangeOrderId: orderId,
-				clientOrderId: fixClientId,
-				qty: qty.toString(),
-				status: 'NEW'
-			}
-		});
-		await this.notifier.send(
-			`✂️ ${position.symbol}: author fixed ${percent ? `${percent}%${ofInitial ? ' of the initial size' : ''}` : take ? `take ${take}` : 'a part'}, closing ${qty.toString()} of ${remaining.toString()} by market`
+		const what = percent
+			? `${percent}%${ofInitial ? ' of the initial size' : ''}`
+			: take
+				? `take ${take}`
+				: 'a part';
+		const left = rest.map(
+			cut =>
+				`, take ${cut.index + 1} is now ${cut.left.toString()} at ${Number(cut.price)}`
 		);
-		for (const cut of cuts) {
-			if (cut.left.gt(0)) {
-				await this.placeTakeAgain(position, cut, cut.left, info);
-			}
-		}
+		await this.notifier.send(
+			`✂️ ${symbol}: author fixed ${what}, closing ${qty.toString()} of ${remaining.toString()} by market${left.join('')}${note}`
+		);
 	}
 
-	private async placeTakeAgain(
-		position: { id: number; symbol: string; side: Side },
-		take: Take,
-		qty: Decimal,
-		info: SymbolInfo
-	) {
-		const price = new Decimal(take.price ?? 0);
-		const takeClientId = clientId(position.id, `t${take.index + 1}`);
-		let orderId: string;
+	/** After an error the take may be cancelled, filled or still waiting */
+	private async cancelTake(id: string) {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const cancelled = await this.exchange.cancelAlgo(id).then(
+				() => true,
+				() => false
+			);
+			if (cancelled) return 'cancelled';
+			await pause(1000);
+			const waiting = await this.exchange.waitingOrders();
+			if (!waiting.some(item => item.id === id)) return 'gone';
+		}
+		return 'waiting';
+	}
+
+	/**
+	 * The row is saved first, so the monitor finishes what WEEX did not.
+	 * Returns what was done, for the API.
+	 */
+	async close(positionId: number, why: string, keepFilled = false) {
+		const position = await this.active(positionId);
+		const { symbol, side } = position;
+		const remaining = position.remainingQty.toString();
+		const pending = position.status === 'PENDING';
+		const planned = await this.prisma.order.findFirst({
+			where: {
+				positionId,
+				kind: 'CLOSE',
+				status: 'NEW',
+				exchangeOrderId: null
+			},
+			orderBy: { id: 'desc' }
+		});
+		const covers =
+			planned && new Decimal(planned.qty.toString()).gte(remaining);
+		if (planned && (keepFilled || covers)) {
+			await this.notifier.send(`ℹ️ ${symbol}: ${why}, already in progress`);
+			return 'already closing';
+		}
+		const order = await this.prisma.order.create({
+			data: plannedOrder(positionId, 'CLOSE', keepFilled ? '0' : remaining)
+		});
+		if (pending) {
+			await this.notifier.send(`🚫 ${symbol}: ${why}, cancelling the entry`);
+			return 'cancelling the entry';
+		}
 		try {
-			orderId = await this.exchange.placeTakeProfit({
-				symbol: position.symbol,
-				side: position.side,
-				triggerPrice: roundPrice(price, info.pricePrecision).toString(),
-				qty: formatQty(qty, info.quantityPrecision),
-				clientOrderId: takeClientId
+			const live = await this.exchange.position(symbol, side);
+			if (!live) {
+				await this.notifier.send(
+					`ℹ️ ${symbol}: ${why}, but WEEX shows no position now. If it is still there, the bot closes it on the next check`
+				);
+				return 'no position on WEEX';
+			}
+			const exchangeOrderId = await this.exchange.closePosition(
+				symbol,
+				side,
+				Decimal.min(remaining, live.size).toString(),
+				order.clientOrderId
+			);
+			await this.prisma.order.update({
+				where: { id: order.id },
+				data: { exchangeOrderId }
 			});
 		} catch (error) {
-			await this.notifier.send(
-				`🚨 ${position.symbol}: ${qty.toString()} left without a take at ${price.toString()} (${(error as Error).message}), place it on WEEX by hand`
-			);
-			return;
-		}
-		// The cancelled row keeps only the closed part, takesLeft counts by it
-		await this.prisma.order.update({
-			where: { id: take.id },
-			data: { qty: new Decimal(take.qty).minus(qty).toString() }
-		});
-		await this.prisma.order.create({
-			data: {
-				positionId: position.id,
-				kind: 'TAKE_PROFIT',
-				exchangeOrderId: orderId,
-				clientOrderId: takeClientId,
-				price: price.toString(),
-				qty: qty.toString(),
-				status: 'NEW'
-			}
-		});
-		await this.notifier.send(
-			`🎯 ${position.symbol}: take ${take.index + 1} is now ${qty.toString()} at ${price.toString()}`
-		);
-	}
-
-	private async closeFilledEntry(
-		position: {
-			id: number;
-			symbol: string;
-			side: Side;
-			riskUsd: Prisma.Decimal;
-		},
-		state: { executedQty: number; avgPrice: number },
-		reason: string
-	) {
-		const live = await this.exchange.position(position.symbol, position.side);
-		if (!live || live.size <= 0) {
-			await this.notifier.send(
-				`ℹ️ ${position.symbol}: entry had filled and the position is already gone, the monitor will record it`
-			);
-			return;
-		}
-		const qty = String(Math.min(state.executedQty, live.size));
-		await this.exchange.closePosition(
-			position.symbol,
-			position.side,
-			qty,
-			clientId(position.id, 'c')
-		);
-		await this.exchange
-			.cancelProtectOrders(position.symbol, position.side)
-			.catch(error =>
-				this.notifier.send(
-					`⚠️ ${position.symbol}: some stop/take orders were not cancelled (${(error as Error).message}), remove them on WEEX`
-				)
-			);
-		const exit = await this.exchange.lastPrice(position.symbol);
-		const entry = state.avgPrice || exit;
-		const info = await this.exchange.symbolInfo(position.symbol);
-		const total = netPnl(
-			position.side,
-			entry,
-			exit,
-			qty,
-			Math.max(this.config.risk.feeRate, info?.takerFee ?? 0)
-		);
-		await this.prisma.position.update({
-			where: { id: position.id },
-			data: {
-				status: 'CLOSED',
-				entryPrice: entry,
-				qty,
-				remainingQty: 0,
-				pnlUsd: total.toDecimalPlaces(8).toString(),
-				resultR: total
-					.div(position.riskUsd.toString())
-					.toDecimalPlaces(4)
-					.toString(),
-				openedAt: new Date(),
-				closedAt: new Date()
-			}
-		});
-		await this.notifier.send(
-			`🔴 ${position.symbol}: entry had already filled, closed by market, ${reason}`
-		);
-	}
-
-	async close(positionId: number, reason: string, keepFilled = false) {
-		const position = await this.prisma.position.findUniqueOrThrow({
-			where: { id: positionId }
-		});
-		if (!ACTIVE_STATUSES.includes(position.status)) {
-			throw new Error(`position is ${position.status.toLowerCase()}`);
-		}
-		if (position.dryRun !== this.config.dryRun) {
-			throw new Error(
-				`position belongs to ${position.dryRun ? 'paper' : 'live'} mode`
+			throw new BadGatewayException(
+				`not closed yet (${reason(error)}), the bot will try again`
 			);
 		}
-		if (position.status === 'PENDING') {
-			if (position.entryOrderId) {
-				const cancelError = await this.exchange
-					.cancelOrder(position.symbol, position.entryOrderId)
-					.then(
-						() => null,
-						(error: Error) => error
-					);
-				const state = await this.exchange.order(
-					position.symbol,
-					position.entryOrderId
-				);
-				if (cancelError && state.status === 'NEW' && !state.executedQty) {
-					throw cancelError;
-				}
-				if (state.executedQty > 0 && keepFilled) {
-					await this.notifier.send(
-						`⚠️ ${position.symbol}: entry was already filled for ${state.executedQty}, keeping that part with its stop`
-					);
-					return;
-				}
-				if (state.executedQty > 0) {
-					return this.closeFilledEntry(position, state, reason);
-				}
-			}
-			await this.prisma.position.update({
-				where: { id: positionId },
-				data: { status: 'CANCELLED', remainingQty: 0, closedAt: new Date() }
-			});
-			await this.notifier.send(
-				`🚫 ${position.symbol}: entry cancelled, ${reason}`
-			);
-			return;
-		}
-		let remaining = new Decimal(position.remainingQty.toString());
-		if (remaining.lte(0)) return;
-		const live = await this.exchange.position(position.symbol, position.side);
-		if (!live || live.size <= 0) {
-			await this.notifier.send(
-				`ℹ️ ${position.symbol}: already closed on WEEX, the monitor will record it`
-			);
-			return;
-		}
-		if (remaining.gt(live.size)) remaining = new Decimal(live.size);
-		const closeClientId = clientId(position.id, 'c');
-		const orderId = await this.exchange.closePosition(
-			position.symbol,
-			position.side,
-			remaining.toString(),
-			closeClientId
-		);
-		await this.prisma.order.create({
-			data: {
-				positionId,
-				kind: 'CLOSE',
-				exchangeOrderId: orderId,
-				clientOrderId: closeClientId,
-				qty: remaining.toString(),
-				status: 'NEW'
-			}
-		});
-		await this.notifier.send(
-			`🔴 ${position.symbol}: closing by market, ${reason}`
-		);
+		await this.notifier.send(`🔴 ${symbol}: closing by market, ${why}`);
+		return 'closing';
 	}
 }

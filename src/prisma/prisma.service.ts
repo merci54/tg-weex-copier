@@ -8,8 +8,16 @@ export class PrismaService
 	implements OnApplicationShutdown
 {
 	constructor() {
+		// Without limits one frozen query would stop the watch of open trades
 		super({
-			adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL })
+			errorFormat: 'minimal',
+			adapter: new PrismaPg({
+				connectionString: process.env.DATABASE_URL,
+				connectionTimeoutMillis: 5000,
+				query_timeout: 15_000,
+				statement_timeout: 15_000,
+				lock_timeout: 10_000
+			})
 		});
 	}
 

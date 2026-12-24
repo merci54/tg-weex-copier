@@ -5,12 +5,13 @@ import { Api, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { parseMessage } from '../parser/signal.parser';
 import { needsDialogs, parseChannel, replyToOf } from '../telegram/channel';
+import { toolSession } from './session';
 
 async function main() {
 	const limit = Number(process.argv[2] ?? 200);
 	const apiId = Number(process.env.TG_API_ID);
 	const apiHash = process.env.TG_API_HASH ?? '';
-	const session = process.env.TG_SESSION ?? '';
+	const session = await toolSession();
 	const channels = (process.env.TG_CHANNELS ?? '')
 		.split(',')
 		.map(item => item.trim())
