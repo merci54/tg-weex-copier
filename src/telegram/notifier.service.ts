@@ -5,7 +5,7 @@ import { reason } from '../common/reason';
 import { Serial } from '../common/serial';
 import { within } from '../common/within';
 import { AppConfig } from '../config/app.config';
-import { esc } from '../trading/messages';
+import { esc } from '../common/look';
 import { BotApi, BotError, chunks } from './bot.api';
 import { isRefusal, TelegramService } from './telegram.service';
 

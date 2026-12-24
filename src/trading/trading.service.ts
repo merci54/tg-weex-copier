@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
+import { money } from '../common/look';
 import { reason } from '../common/reason';
 import { AppConfig } from '../config/app.config';
 import {
@@ -47,7 +48,6 @@ import {
 	takeSplit
 } from '../risk/risk';
 import { SettingsService } from '../signals/settings.service';
-import { money } from '../telegram/bot.format';
 import { NotifierService } from '../telegram/notifier.service';
 import {
 	heldInfo,

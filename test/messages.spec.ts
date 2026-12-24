@@ -1,8 +1,8 @@
+import { esc } from '../src/common/look';
 import { paperMark } from '../src/telegram/notifier.service';
 import {
 	closeMessage,
 	duration,
-	esc,
 	fillMessage,
 	openMessage,
 	partMessage,

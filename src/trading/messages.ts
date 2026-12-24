@@ -1,39 +1,16 @@
-import Decimal from 'decimal.js';
-import { money } from '../telegram/bot.format';
-
-const dollars = (value: number) => money(value).replace('+', '');
-
-export function esc(text: string) {
-	return text
-		.replace(/&/g, '&amp;')
-		.replace(/</g, '&lt;')
-		.replace(/>/g, '&gt;');
-}
-
-const NBSP = '\u00a0';
-
-function usd(value: number) {
-	return money(Math.round(value * 100) / 100);
-}
-
-/** 0.33R, 1.4R, −0.99R */
-function inR(value: number, riskUsd: number) {
-	return `${String(Number((value / riskUsd).toFixed(2))).replace('-', '−')}R`;
-}
-
-function coin(symbol: string) {
-	return symbol.replace(/USDT$/, '');
-}
-
-function plainPrice(price: number) {
-	return new Decimal(price).toFixed();
-}
-
-function nicePrice(price: number) {
-	const [whole, rest] = plainPrice(price).split('.');
-	const grouped = whole!.replace(/\B(?=(\d{3})+$)/g, NBSP);
-	return rest ? `${grouped}.${rest}` : grouped;
-}
+import {
+	coin,
+	dollars,
+	esc,
+	inR,
+	isEven,
+	ladder,
+	type Money,
+	name,
+	nicePrice,
+	type Step,
+	usd
+} from '../common/look';
 
 export function duration(ms: number) {
 	const minutes = Math.max(0, Math.round(ms / 60000));
@@ -43,41 +20,6 @@ export function duration(ms: number) {
 	if (days) return `${days}d ${hours}h`;
 	if (hours) return `${hours}h ${rest}m`;
 	return `${rest}m`;
-}
-
-function name(side: string, symbol: string) {
-	return `<b>${esc(side)} ${esc(coin(symbol))}</b>`;
-}
-
-/** What the trade earns or loses when it sells a part at this price */
-export interface Money {
-	price: number;
-	usd: number;
-}
-
-interface Step {
-	icon: string;
-	price: number;
-	text: string;
-	about?: boolean;
-}
-
-/** Prices from the highest to the lowest, as on a chart */
-function ladder(steps: Step[], toCopy = false) {
-	const show = toCopy ? plainPrice : nicePrice;
-	const rows = steps
-		.toSorted((a, b) => b.price - a.price)
-		.map(step => ({
-			...step,
-			cell: `${step.about ? '~' : ''}${show(step.price)}`
-		}));
-	const width = toCopy ? 0 : Math.max(...rows.map(row => row.cell.length));
-	return rows
-		.map(
-			({ icon, cell, text }) =>
-				`${icon} <code>${cell.padEnd(width, NBSP)}</code>  ${text}`
-		)
-		.join('\n');
 }
 
 const target = (take: Money): Step => ({
@@ -103,10 +45,6 @@ function allTargets(takes: Money[], riskUsd: number) {
 				: `All ${takes.length} targets`;
 	return `${label} <b>${usd(total)}</b> · ${inR(total, riskUsd)}`;
 }
-
-/** Fees alone, not a real loss */
-const isEven = (value: number, riskUsd: number) =>
-	Math.abs(value) < riskUsd * 0.05;
 
 export interface OpenInfo {
 	side: string;

@@ -5,23 +5,27 @@ import {
 	OnApplicationBootstrap,
 	OnApplicationShutdown
 } from '@nestjs/common';
+import { coin, esc } from '../common/look';
 import { reason } from '../common/reason';
 import { AppConfig } from '../config/app.config';
 import { EXCHANGE, type ExchangeClient } from '../exchange/exchange.types';
+import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { keptTakes, netPnl, type Num, takeSplit } from '../risk/risk';
 import { SettingsService } from '../signals/settings.service';
 import { channelStats, periodStats } from '../trading/stats';
+import { scaleOf, scalePrice } from '../trading/symbols';
 import { ACTIVE_STATUSES } from '../trading/trading.constants';
 import { TradingService } from '../trading/trading.service';
 import { BotApi, BotError } from './bot.api';
 import { NotifierService } from './notifier.service';
 import { TelegramService } from './telegram.service';
 import {
-	formatChannels,
 	formatLast,
 	formatOpen,
+	formatStats,
 	formatStatus,
-	formatSummary,
+	type OpenItem,
 	timeZone
 } from './bot.format';
 
@@ -57,6 +61,10 @@ const COMMANDS = [
 	{ command: 'pause', description: 'Не открывать новые сделки' },
 	{ command: 'resume', description: 'Снова открывать сделки' }
 ];
+
+type Position = Prisma.PositionGetPayload<{
+	include: { signal: { include: { channel: true } }; orders: true };
+}>;
 
 /** Conflicts in a row before the owner hears about a second copy */
 const CONFLICTS = 3;
@@ -161,6 +169,7 @@ export class BotService
 		try {
 			const text = await this.answer(command);
 			await this.bot.send(String(message.chat.id), text, {
+				parse_mode: 'HTML',
 				reply_markup: KEYBOARD
 			});
 		} catch (error) {
@@ -175,9 +184,16 @@ export class BotService
 		switch (command) {
 			case 'help':
 				return [
-					'Я присылаю каждое действие бота: вход, перенос стопа, тейки, закрытие.',
-					'Кнопки снизу: открытые сделки, статистика, последние сделки, статус.',
-					'/pause и /resume ставят открытие новых сделок на паузу и снимают её.'
+					'👋 <b>Я копирую сделки из канала на WEEX</b>',
+					'',
+					'Присылаю каждое действие: вход, перенос стопа, тейки, закрытие.',
+					'',
+					'📈 /open  открытые сделки',
+					'📊 /stats  статистика',
+					'📜 /last  последние сделки',
+					'⚙️ /status  режим, баланс, лимиты',
+					'⏸ /pause  не открывать новые сделки',
+					'▶️ /resume  снова открывать'
 				].join('\n');
 			case 'open':
 				return this.open();
@@ -191,23 +207,26 @@ export class BotService
 				return this.pause();
 			case 'resume':
 				await this.settings.setPaused(false);
-				return '▶️ Торговля снова включена';
+				return '▶️ <b>Бот снова торгует</b>\nНовые сигналы открываются как обычно';
 		}
 	}
 
 	private async pause() {
 		await this.settings.setPaused(true);
 		const text =
-			'⏸ Пауза: новые сделки не открываются, открытые ведутся дальше';
+			'⏸ <b>Бот на паузе</b>\nНовые сделки не открываются, открытые ведутся дальше';
 		const limits = await this.trading.waitingLimits();
 		if (!limits.length) return text;
-		return `${text}\n⚠️ Уже стоят лимитки: ${limits.join(', ')}. Они ещё могут сработать, если они не нужны, отмени их на WEEX`;
+		return `${text}\n\n⚠️ Уже стоят лимитки: <b>${esc(limits.map(coin).join(', '))}</b>. Они ещё могут сработать, если они не нужны, отмени их на WEEX`;
 	}
 
 	private async open() {
 		const positions = await this.prisma.position.findMany({
 			where: { status: { in: ACTIVE_STATUSES }, dryRun: this.config.dryRun },
-			include: { signal: true },
+			include: {
+				signal: { include: { channel: true } },
+				orders: { where: { kind: 'TAKE_PROFIT', status: 'NEW' } }
+			},
 			orderBy: { id: 'asc' }
 		});
 		const prices = new Map<string, number | null>();
@@ -218,25 +237,58 @@ export class BotService
 			);
 		}
 		return formatOpen(
-			positions.map(item => {
-				const entry = item.entryPrice ?? item.signal.entry;
-				return {
-					id: item.id,
-					symbol: item.symbol,
-					side: item.side,
-					status: item.status,
-					leverage: item.leverage,
-					entry: entry === null ? null : Number(entry),
-					stop: Number(item.stopPrice),
-					qty: Number(item.qty),
-					remainingQty: Number(item.remainingQty),
-					riskUsd: Number(item.riskUsd),
-					price: prices.get(item.symbol) ?? null,
-					realizedUsd: Number(item.pnlUsd ?? 0),
-					openedAt: item.openedAt
-				};
-			})
+			positions.map(item =>
+				this.openItem(item, prices.get(item.symbol) ?? null)
+			)
 		);
+	}
+
+	private openItem(item: Position, price: number | null): OpenItem {
+		const { symbol, side, status, leverage } = item;
+		const entry = item.entryPrice ?? item.signal.entry;
+		// A market order that is not filled yet has no price of its own
+		const from = Number(entry ?? price ?? 0);
+		const usdAt = (at: number, qty: Num) =>
+			netPnl(side, from, at, qty, this.config.risk.feeRate).toNumber();
+		return {
+			symbol,
+			side,
+			status,
+			leverage,
+			entry: entry === null ? null : Number(entry),
+			stop: Number(item.stopPrice),
+			stopUsd: usdAt(Number(item.stopPrice), String(item.remainingQty)),
+			qty: Number(item.qty),
+			remainingQty: Number(item.remainingQty),
+			riskUsd: Number(item.riskUsd),
+			price,
+			realizedUsd: Number(item.pnlUsd ?? 0),
+			takes: this.takesOf(item).map(take => ({
+				price: take.price,
+				usd: usdAt(take.price, take.qty)
+			}))
+		};
+	}
+
+	private takesOf({ status, side, symbol, signal, orders, ...item }: Position) {
+		if (status !== 'PENDING') {
+			const takes = orders.map(order => ({
+				price: String(order.price),
+				qty: String(order.qty)
+			}));
+			return keptTakes(side, takes, String(item.remainingQty));
+		}
+		// They are placed after the fill, here is what the bot plans
+		const targets = signal.targets as number[];
+		const percents = takeSplit(
+			targets.length,
+			signal.channel.takeSplit as number[] | null
+		);
+		const scale = scaleOf(symbol, signal.symbol);
+		return targets.map((target, index) => ({
+			price: scalePrice(target, scale),
+			qty: (Number(item.qty) * percents[index]!) / 100
+		}));
 	}
 
 	private async stats() {
@@ -247,14 +299,14 @@ export class BotService
 			periodStats(this.prisma, null, this.config.dryRun),
 			channelStats(this.prisma, this.config.dryRun)
 		]);
-		return [
-			formatSummary(`📅 Сегодня с 00:00, ${timeZone()}`, today),
-			formatSummary('🗓 7 дней', last7),
-			formatSummary('📊 Всё время', all),
-			formatChannels(channels)
-		]
-			.filter(Boolean)
-			.join('\n\n');
+		return formatStats(
+			[
+				['📅', `Сегодня с 00:00, ${timeZone()}`, today],
+				['🗓', '7 дней', last7],
+				['📊', 'Всё время', all]
+			],
+			channels
+		);
 	}
 
 	private async last() {
@@ -279,7 +331,6 @@ export class BotService
 		return formatStatus({
 			dryRun: this.config.dryRun,
 			paused: await this.settings.isPaused(),
-			exchange: this.exchange.name,
 			telegram: this.telegram.connected,
 			problems: this.telegram.problems,
 			balance: await this.exchange.balance().catch(() => null),

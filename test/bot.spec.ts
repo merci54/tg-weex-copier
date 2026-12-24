@@ -1,16 +1,15 @@
 import { BotError, chunks } from '../src/telegram/bot.api';
 import {
-	formatChannels,
 	formatLast,
 	formatOpen,
 	formatStatus,
-	formatSummary,
-	money,
+	formatStats,
 	unrealized
 } from '../src/telegram/bot.format';
+import { money } from '../src/common/look';
 import { BotService, commandOf } from '../src/telegram/bot.service';
 import { summarize } from '../src/trading/stats';
-import { skipWaits } from './harness';
+import { desk, skipWaits } from './harness';
 
 describe('BotService', () => {
 	afterEach(() => jest.restoreAllMocks());
@@ -84,7 +83,10 @@ describe('/pause', () => {
 			none,
 			{
 				ownerId: '5',
-				send: async (_chat: string, text: string) => void sent.push(text)
+				send: async (_chat: string, text: string, extra: object) => {
+					expect(extra).toMatchObject({ parse_mode: 'HTML' });
+					sent.push(text);
+				}
 			} as never,
 			none,
 			{ setPaused } as never,
@@ -103,11 +105,54 @@ describe('/pause', () => {
 
 	it('names the limits that can still open a trade', async () => {
 		const text = await pause(['RIVERUSDT', 'ADAUSDT']);
-		expect(text).toMatch(/Пауза.*RIVERUSDT, ADAUSDT.*ещё могут/s);
+		expect(text).toMatch(/пауз.*RIVER, ADA.*ещё могут/is);
 	});
 
 	it('is short when no limit waits', async () => {
 		expect(await pause([])).not.toMatch(/лимит/i);
+	});
+});
+
+describe('/open', () => {
+	it('gives every trade its waiting takes and what they bring', async () => {
+		const t = await desk();
+		t.price('RIVER', 1);
+		await t.signal();
+		await t.tick();
+		t.price('RIVER', 1.1);
+		await t.tick();
+		t.price('ADA', 1);
+		await t.signal({
+			symbol: 'ADA',
+			entry: 0.9,
+			stop: 0.8,
+			targets: [1.1, 1.2]
+		});
+		const sent: string[] = [];
+		const none = {} as never;
+		const service = new BotService(
+			{ dryRun: false, risk: { feeRate: 0.0008 } } as never,
+			t.prisma as never,
+			{
+				ownerId: '5',
+				send: async (_chat: string, text: string) => void sent.push(text)
+			} as never,
+			none,
+			none,
+			none,
+			t.exchange as never,
+			none
+		);
+		await (service as any).handle({
+			from: { id: 5 },
+			chat: { id: 5 },
+			text: '/open'
+		});
+		const text = seen(sent.join()).join('\n');
+		expect(text).toMatch(
+			/🎯 LONG RIVER[^]*🎯 1\.3\s+\+\$8\.80\n🎯 1\.2\s+\+\$5\.87\n📍 1\.1\s[^]*безубыток[^]*Уже взято \+\$3\.87/
+		);
+		expect(text).toMatch(/⏳ LONG ADA[^]*🎯 1\.2\s+\+\$[^]*🎯 1\.1\s+\+\$/);
 	});
 });
 
@@ -128,87 +173,200 @@ describe('summarize', () => {
 		});
 		expect(summary.avgR).toBeCloseTo(0.5);
 	});
-
-	it('handles no trades', () => {
-		expect(formatSummary('📊', summarize([]))).toContain('нет');
-	});
 });
+
+/** Without tags, the spaces that keep the columns become normal ones */
+const seen = (html: string) =>
+	html
+		.replace(/<[^>]+>/g, '')
+		.replace(/\u00a0/g, ' ')
+		.split('\n');
 
 describe('formatting', () => {
 	const item = {
-		id: 1,
 		symbol: 'ETHUSDT',
-		side: 'SHORT',
+		side: 'SHORT' as const,
 		status: 'OPEN',
 		leverage: 5,
 		entry: 2000,
 		stop: 2050,
+		stopUsd: -31.94,
 		qty: 0.6,
 		remainingQty: 0.6,
 		riskUsd: 30,
 		price: 1950,
 		realizedUsd: 0,
-		openedAt: null
+		takes: [
+			{ price: 1900, usd: 29.1 },
+			{ price: 1800, usd: 59.2 }
+		]
 	};
 
 	const status = {
 		dryRun: false,
 		paused: false,
-		exchange: 'weex',
 		telegram: true,
 		balance: { total: 303.66, available: 284.55 },
 		open: 1,
 		maxOpen: 6,
 		riskUsd: 15,
 		riskPct: 0,
+		riskByTopic: [[110, 8]] as [number, number][],
 		lossToday: 0,
 		lossLimit: 300,
 		maxLeverage: 50
 	};
 
-	it('shows the whole balance and what is free', () => {
-		expect(formatStatus(status)).toContain('Баланс: $303.66, свободно $284.55');
-		expect(formatStatus({ ...status, balance: null })).toContain('Баланс: —');
+	it('shows the status with the numbers in one column', () => {
+		expect(seen(formatStatus(status))).toEqual([
+			'▶️ Бот торгует · реальные деньги',
+			'',
+			'💰 $303.66  баланс',
+			'🔓 $284.55  свободно',
+			'📈 1 из 6   сделок открыто',
+			'📉 $0.00    убыток за сегодня, лимит $300',
+			'',
+			'🎲 $15      риск на сделку',
+			'🎲 $8       риск в ветке 110',
+			'⚡ x50      плечо не выше',
+			'',
+			'✅ Telegram подключён'
+		]);
 	});
 
-	it('names what does not work in Telegram', () => {
-		const problems = ['topic 86 of Forum can not be read'];
-		expect(formatStatus({ ...status, problems })).toContain(
-			'⚠️ topic 86 of Forum can not be read'
-		);
+	it('names what does not work', () => {
+		const text = formatStatus({
+			...status,
+			dryRun: true,
+			paused: true,
+			riskPct: 2,
+			balance: null,
+			telegram: false,
+			problems: ['topic 86 of <Forum> can not be read']
+		});
+		expect(seen(text)[0]).toBe('⏸ Бот на паузе · бумажные сделки');
+		expect(seen(text)).toContain('💰 —       баланс');
+		expect(seen(text)).toContain('🎲 2%      риск на сделку, от баланса');
+		expect(text).toContain('❌ Telegram не подключён');
+		expect(text).toContain('⚠️ topic 86 of &lt;Forum&gt; can not be read');
+		expect(text).not.toContain('свободно');
 	});
 
-	it('shows every topic of a channel apart', () => {
+	it('shows the statistics by period and by topic', () => {
+		const none = summarize([]);
+		const all = summarize([
+			{ pnl: 0.73, r: 0.0725 },
+			{ pnl: -10.87, r: -1.0875 }
+		]);
 		const row = {
 			id: 1,
-			title: 'Forum',
-			topic: 110,
+			title: 'A & B',
+			topic: 110 as number | null,
 			signals: 5,
 			skipped: 3,
-			closed: 2,
-			wins: 1,
-			pnl_usd: -3.47,
-			avg_r: -0.4,
-			winRate: 0.5
+			closed: 1,
+			wins: 0,
+			pnl_usd: -10.87,
+			avg_r: -1.09,
+			winRate: 0
 		};
-		expect(formatChannels([row, { ...row, topic: null }])).toBe(
+		const text = formatStats(
 			[
-				'📡 По каналам',
-				'Forum, ветка 110: сигналов 5, пропущено 3, закрыто 2, винрейт 50%, PnL −$3.47',
-				'Forum: сигналов 5, пропущено 3, закрыто 2, винрейт 50%, PnL −$3.47'
-			].join('\n')
+				['📅', 'Сегодня', none],
+				['🗓', '7 дней', all]
+			],
+			[
+				{ ...row, topic: null, closed: 0, pnl_usd: 0 },
+				{ ...row, topic: 2, wins: 1, pnl_usd: 0.73, winRate: 1 },
+				row
+			]
 		);
+		expect(text).toContain('📡 <b>A &amp; B</b>');
+		expect(seen(text)).toEqual([
+			'📅 Сегодня · сделок нет',
+			'',
+			'🗓 7 дней · −$10.14',
+			'✅ 1 · ❌ 1 · винрейт 50%',
+			'В среднем −0.51R на сделку',
+			'Лучшая +$0.73, худшая −$10.87',
+			'',
+			'📡 A &amp; B',
+			'▫️ $0.00    без ветки · сигналов 5, закрыто 0',
+			'✅ +$0.73   ветка 2 · сигналов 5, закрыто 1, винрейт 100%',
+			'❌ −$10.87  ветка 110 · сигналов 5, закрыто 1, винрейт 0%'
+		]);
 	});
 
-	it('shows when a trade closed in local time and names the zone', () => {
+	it('lists closed trades in local time and names the zone', () => {
 		const closedAt = new Date(2026, 11, 24, 0, 30);
-		const text = formatLast([
-			{ symbol: 'X', side: 'LONG', pnl: 1, r: 1, closedAt }
-		]);
-		expect(text).toContain('24.12, 00:30');
-		expect(text.split('\n')[0]).toContain(
-			Intl.DateTimeFormat().resolvedOptions().timeZone
+		const lines = seen(
+			formatLast([
+				{ symbol: 'BTCUSDT', side: 'LONG', pnl: -30, r: -1, closedAt },
+				{
+					symbol: 'ADAUSDT',
+					side: 'SHORT',
+					pnl: 0.73,
+					r: 0.0725,
+					closedAt: null
+				}
+			])
 		);
+		const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+		expect(lines).toEqual([
+			'📜 Последние сделки',
+			'',
+			'❌ −$30.00  LONG BTC · −1R · 24.12, 00:30',
+			'✅ +$0.73   SHORT ADA · 0.07R',
+			'',
+			`Время: ${zone}`
+		]);
+		expect(formatLast([])).toBe('📜 Закрытых сделок пока нет');
+	});
+
+	it('shows an open trade as a ladder with the price now', () => {
+		expect(seen(formatOpen([item]))).toEqual([
+			'📈 Открыто: 1 · сейчас +$30.00',
+			'',
+			'🟢 SHORT ETH · x5',
+			'🛑 2 050  стоп, −$31.94',
+			'🔵 2 000  вход',
+			'📍 1 950  сейчас, +$30.00',
+			'🎯 1 900  +$29.10',
+			'🎯 1 800  +$59.20'
+		]);
+		expect(formatOpen([])).toBe('📈 Открытых сделок нет');
+	});
+
+	it('shows what an open trade has taken already', () => {
+		const lines = seen(
+			formatOpen([
+				{
+					...item,
+					status: 'TP1_HIT',
+					remainingQty: 0.3,
+					realizedUsd: 8.66,
+					stop: 1996,
+					stopUsd: 0.01,
+					takes: item.takes.slice(1)
+				}
+			])
+		);
+		expect(lines[2]).toBe('🎯 SHORT ETH · x5 · осталось 50%');
+		expect(lines).toContain('🛡 1 996  стоп, безубыток');
+		expect(lines.at(-1)).toBe('Уже взято +$8.66 · 0.29R');
+	});
+
+	it('shows a waiting limit without a result', () => {
+		const lines = seen(formatOpen([{ ...item, status: 'PENDING' }]));
+		expect(lines[0]).toBe('📈 Открыто: 1');
+		expect(lines[2]).toBe('⏳ SHORT ETH · x5 · ждёт вход');
+		expect(lines).toContain('📍 1 950  сейчас');
+	});
+
+	it('manages without a price', () => {
+		const lines = seen(formatOpen([{ ...item, price: null }]));
+		expect(lines.at(-1)).toBe('⚠️ текущая цена не прочитана');
+		expect(lines.join()).not.toContain('📍');
 	});
 
 	it('signs money', () => {
@@ -223,28 +381,6 @@ describe('formatting', () => {
 
 	it('skips pnl while the entry is pending', () => {
 		expect(unrealized({ ...item, status: 'PENDING' })).toBeNull();
-	});
-
-	it('shows open positions in R', () => {
-		const text = formatOpen([item]);
-		expect(text).toContain('SHORT ETHUSDT x5');
-		expect(text).toContain('+$30.00 (1.00R)');
-	});
-
-	it('shows what an open trade has taken already', () => {
-		const text = formatOpen([
-			{ ...item, remainingQty: 0.3, realizedUsd: 8.66 }
-		]);
-		expect(text).toContain('осталось 50%');
-		expect(text).toContain('зафиксировано +$8.66');
-		expect(formatOpen([item])).not.toContain('зафиксировано');
-	});
-
-	it('lists closed trades', () => {
-		const text = formatLast([
-			{ symbol: 'BTCUSDT', side: 'LONG', pnl: -30, r: -1, closedAt: null }
-		]);
-		expect(text).toContain('❌ LONG BTCUSDT: −$30.00 (-1.00R)');
 	});
 
 	it('splits long messages by lines', () => {
